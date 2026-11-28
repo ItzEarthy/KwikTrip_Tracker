@@ -5,7 +5,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const multer = require("multer");
 const config = require("./config");
-const { createRateLimiter } = require("./auth");
+const { rateLimit } = require("express-rate-limit");
 
 const RATING_FIELDS = ["Overall", "Clean", "Staff", "Hotspot", "Bathroom", "Vibe"];
 const IMAGE_TYPES = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp" };
@@ -15,7 +15,12 @@ function createRouter({ db, auth, locations }) {
   const router = express.Router();
   const { requireAuth, requireAdmin } = auth;
   const storeNumbers = new Set(locations.map((l) => String(l.storeNumber)));
-  const authLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 30 });
+  const limitMessage = { error: "Too many requests. Please wait a few minutes and try again." };
+  // Generous overall limit (a map load is only a handful of requests) plus a strict one for logins.
+  router.use(
+    rateLimit({ windowMs: 60 * 1000, limit: config.RATE_LIMIT_PER_MIN, standardHeaders: "draft-8", legacyHeaders: false, message: limitMessage })
+  );
+  const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false, message: limitMessage });
 
   const upload = multer({
     storage: multer.diskStorage({
@@ -420,7 +425,7 @@ function createRouter({ db, auth, locations }) {
   });
 
   router.post("/visits/:visitId/review", upload.array("photos", 10), (req, res) => {
-    const files = req.files || [];
+    const files = Array.isArray(req.files) ? req.files : [];
     const fail = (status, error) => {
       discardUploads(files);
       res.status(status).json({ error });
@@ -562,40 +567,45 @@ function createRouter({ db, auth, locations }) {
 
   router.post("/locations/activity-batch", (req, res) => {
     const raw = req.body?.storeNumbers;
-    const stores = (Array.isArray(raw) ? raw : String(raw || "").split(","))
-      .map((s) => String(s).trim())
-      .filter(Boolean)
-      .slice(0, 2000);
+    // Only real store numbers are accepted, so user input never becomes an arbitrary object key.
+    const stores = [
+      ...new Set(
+        (Array.isArray(raw) ? raw : String(raw || "").split(","))
+          .map((s) => String(s).trim())
+          .filter((s) => storeNumbers.has(s))
+      ),
+    ].slice(0, 2000);
     if (!stores.length) return res.json({});
     const me = String(req.user.id);
     const friends = new Set(friendIdsOf(req.user.id).map(String));
-    const result = {};
-    stores.forEach((s) => (result[s] = { reviewedByUser: false, friendReviewed: false }));
+    const result = new Map(stores.map((s) => [s, { reviewedByUser: false, friendReviewed: false }]));
     const ph = stores.map(() => "?").join(",");
     db.prepare(`SELECT storeNumber, userId FROM reviews WHERE storeNumber IN (${ph})`)
       .all(...stores)
       .forEach((r) => {
-        const entry = result[String(r.storeNumber)];
+        const entry = result.get(String(r.storeNumber));
         if (!entry) return;
         if (String(r.userId) === me) entry.reviewedByUser = true;
         if (friends.has(String(r.userId))) entry.friendReviewed = true;
       });
-    res.json(result);
+    res.json(Object.fromEntries(result));
   });
 
   // Photos are only served to the author, their friends, and admins.
   router.get("/uploads/:filename", (req, res) => {
-    const name = req.params.filename;
+    const name = String(req.params.filename);
     if (!SAFE_FILENAME.test(name)) return res.status(400).json({ error: "Bad file name." });
-    const owner = db
-      .prepare("SELECT r.userId FROM photos p JOIN reviews r ON r.id = p.reviewId WHERE p.filePath = ?")
+    const photo = db
+      .prepare("SELECT p.filePath, r.userId FROM photos p JOIN reviews r ON r.id = p.reviewId WHERE p.filePath = ?")
       .get(name);
-    if (!owner) return res.status(404).json({ error: "File not found." });
-    if (!canView(req.user, owner.userId)) return res.status(403).json({ error: "Not allowed." });
-    const full = path.join(config.UPLOAD_DIR, name);
-    if (!fs.existsSync(full)) return res.status(404).json({ error: "File not found." });
+    if (!photo) return res.status(404).json({ error: "File not found." });
+    if (!canView(req.user, photo.userId)) return res.status(403).json({ error: "Not allowed." });
+    // Serve the name stored in the database, confined to the upload folder.
+    const stored = path.basename(photo.filePath);
     res.set("Cache-Control", "private, max-age=86400");
-    res.sendFile(full);
+    res.sendFile(stored, { root: config.UPLOAD_DIR, dotfiles: "deny" }, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ error: "File not found." });
+    });
   });
 
   // ----------------------------------------------------------------- admin

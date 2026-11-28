@@ -17,5 +17,6 @@ module.exports = {
   // Optional: if unset, a random secret is generated once and saved in DATA_DIR.
   SESSION_SECRET: process.env.SESSION_SECRET || null,
   SESSION_DAYS: parseInt(process.env.SESSION_DAYS, 10) || 30,
+  RATE_LIMIT_PER_MIN: parseInt(process.env.RATE_LIMIT_PER_MIN, 10) || 300,
   MAX_UPLOAD_MB: parseInt(process.env.MAX_UPLOAD_MB, 10) || 8,
 };

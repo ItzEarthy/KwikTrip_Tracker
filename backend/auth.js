@@ -11,11 +11,14 @@ const COOKIE = "kt_session";
 function loadSecret() {
   if (config.SESSION_SECRET) return config.SESSION_SECRET;
   const file = path.join(config.DATA_DIR, "session.secret");
-  if (fs.existsSync(file)) return fs.readFileSync(file, "utf8").trim();
   fs.mkdirSync(config.DATA_DIR, { recursive: true });
-  const secret = crypto.randomBytes(48).toString("hex");
-  fs.writeFileSync(file, secret, { mode: 0o600 });
-  return secret;
+  try {
+    // "wx" fails if the file already exists, so we never overwrite an existing secret.
+    fs.writeFileSync(file, crypto.randomBytes(48).toString("hex"), { mode: 0o600, flag: "wx" });
+  } catch (e) {
+    if (e.code !== "EEXIST") throw e;
+  }
+  return fs.readFileSync(file, "utf8").trim();
 }
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
@@ -23,7 +26,8 @@ const b64url = (buf) => Buffer.from(buf).toString("base64url");
 function createAuth(db) {
   const secret = loadSecret();
   const sign = (data) => crypto.createHmac("sha256", secret).update(data).digest("base64url");
-  const fingerprint = (hash) => crypto.createHash("sha256").update(String(hash)).digest("hex").slice(0, 16);
+  // Keyed (HMAC) fingerprint of the stored bcrypt hash: changes whenever the password changes.
+  const fingerprint = (storedHash) => crypto.createHmac("sha256", secret).update("pw:" + storedHash).digest("hex").slice(0, 16);
 
   function issueToken(user) {
     const now = Math.floor(Date.now() / 1000);
@@ -99,24 +103,4 @@ function createAuth(db) {
   return { setSessionCookie, clearSessionCookie, attachUser, requireAuth, requireAdmin };
 }
 
-// Very small in-memory limiter for login/register attempts.
-function createRateLimiter({ windowMs, max }) {
-  const hits = new Map();
-  return (req, res, next) => {
-    const key = req.ip;
-    const now = Date.now();
-    const entry = hits.get(key) || { count: 0, reset: now + windowMs };
-    if (now > entry.reset) {
-      entry.count = 0;
-      entry.reset = now + windowMs;
-    }
-    entry.count++;
-    hits.set(key, entry);
-    if (entry.count > max) {
-      return res.status(429).json({ error: "Too many attempts. Please wait a few minutes and try again." });
-    }
-    next();
-  };
-}
-
-module.exports = { createAuth, createRateLimiter };
+module.exports = { createAuth };
