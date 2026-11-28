@@ -1,141 +1,114 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api";
+import { useApp } from "../contexts/AppContext";
 import AdminSettingsPanel from "./AdminSettingsPanel";
-const API_BASE = `${window.location.origin}/api`;
+import Navbar from "./Navbar";
 
-export default function AdminPortal({ user, onBack }) {
-  const [users, setUsers] = useState([]);
-  const [editing, setEditing] = useState({}); // temp state for edits
+function UserCard({ u, isSelf, onChanged }) {
+  const { toast } = useApp();
+  const [form, setForm] = useState({ username: u.username, nickname: u.nickname || "", password: "" });
+  const [saving, setSaving] = useState(false);
+  const dirty = form.username !== u.username || form.nickname !== (u.nickname || "") || form.password;
 
-  useEffect(() => {
-    fetch(`${API_BASE}/admin/users?userId=${user.id}`)
-      .then((res) => res.json())
-      .then(setUsers);
-  }, [user.id]);
-
-  const updateField = (id, field, value) => {
-    setEditing((prev) => ({
-      ...prev,
-      [id]: { ...prev[id], [field]: value },
-    }));
+  const call = async (fn, msg) => {
+    setSaving(true);
+    try {
+      await fn();
+      toast(msg);
+      onChanged();
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const saveUser = async (id) => {
-    const { username, nickname, password } = editing[id] || {};
-    if (nickname) {
-      await fetch(`${API_BASE}/users/${id}/nickname`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nickname }),
-      });
-    }
-    if (username) {
-      await fetch(`${API_BASE}/admin/users/${id}/username`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username }),
-      });
-    }
-    if (password && password.length >= 6) {
-      await fetch(`${API_BASE}/users/${id}/reset-password`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ newPassword: password }),
-      });
-    }
-    alert("✅ User updated");
-    window.location.reload();
-  };
-
-  const toggleAdmin = async (id, isAdmin) => {
-    await fetch(`${API_BASE}/admin/users/${id}/role?userId=${user.id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isAdmin: !isAdmin }),
-    });
-    window.location.reload();
-  };
-
-  const deleteUser = async (id) => {
-    if (!window.confirm("Are you sure?")) return;
-    await fetch(`${API_BASE}/admin/users/${id}?userId=${user.id}`, {
-      method: "DELETE",
-    });
-    setUsers(users.filter((u) => u.id !== id));
+  const save = (e) => {
+    e.preventDefault();
+    const body = {};
+    if (form.username !== u.username) body.username = form.username.trim();
+    if (form.nickname !== (u.nickname || "")) body.nickname = form.nickname;
+    if (form.password) body.password = form.password;
+    call(() => api(`/admin/users/${u.id}`, { method: "PUT", body }), `Saved ${form.username}.`);
+    setForm((f) => ({ ...f, password: "" }));
   };
 
   return (
-    <div className="p-4 max-w-4xl mx-auto">
-      <h1 className="text-2xl font-bold mb-4 text-center text-brand-primary">
-        🛠 Admin Portal
-      </h1>
-      <button className="btn mb-4" onClick={onBack}>
-        ⬅ Back
-      </button>
-
-      {/* Settings Panel */}
-      <div className="mb-6">
-        <AdminSettingsPanel userId={user.id} />
+    <form onSubmit={save} className="card flex flex-col gap-2">
+      <div className="flex justify-between items-center text-sm">
+        <span className="font-semibold">
+          #{u.id} {u.isAdmin && <span className="ml-1 text-xs bg-brand text-white rounded px-1.5 py-0.5">admin</span>}
+          {isSelf && <span className="ml-1 text-xs text-zinc-500">(you)</span>}
+        </span>
+        <span className="text-zinc-500 text-xs">
+          {u.totalVisits} check-ins · {u.reviews} reviews
+        </span>
       </div>
+      <div className="grid sm:grid-cols-2 gap-2">
+        <label className="text-xs font-semibold">
+          Username
+          <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} className="w-full mt-0.5" />
+        </label>
+        <label className="text-xs font-semibold">
+          Display name
+          <input value={form.nickname} onChange={(e) => setForm({ ...form, nickname: e.target.value })} className="w-full mt-0.5" />
+        </label>
+      </div>
+      <label className="text-xs font-semibold">
+        Set new password <span className="font-normal text-zinc-500">(leave blank to keep)</span>
+        <input type="password" autoComplete="new-password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className="w-full mt-0.5" />
+      </label>
+      <div className="flex flex-wrap gap-2 mt-1">
+        <button type="submit" className="btn btn-sm" disabled={!dirty || saving}>
+          Save
+        </button>
+        {!isSelf && (
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={saving}
+              onClick={() => call(() => api(`/admin/users/${u.id}`, { method: "PUT", body: { isAdmin: !u.isAdmin } }), u.isAdmin ? "Admin removed." : "Promoted to admin.")}
+            >
+              {u.isAdmin ? "Remove admin" : "Make admin"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={saving}
+              onClick={() =>
+                window.confirm(
+                  `Permanently delete ${u.username}?\n\nThis also deletes their ${u.totalVisits} check-ins, ${u.reviews} reviews, photos and friendships. It can't be undone.`
+                ) && call(() => api(`/admin/users/${u.id}`, { method: "DELETE" }), `Deleted ${u.username}.`)
+              }
+            >
+              Delete user
+            </button>
+          </>
+        )}
+      </div>
+    </form>
+  );
+}
 
-      {/* User Management */}
-      <h2 className="text-xl font-bold mb-4">User Management</h2>
-      <div className="space-y-6">{users.map((u) => (
-          <div key={u.id} className="card p-4 space-y-2">
-            <div><strong>ID:</strong> {u.id}</div>
-            <div>
-              <label className="block text-sm font-semibold">Username</label>
-              <input
-                defaultValue={u.username}
-                onChange={(e) =>
-                  updateField(u.id, "username", e.target.value)
-                }
-                className="w-full"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-semibold">Nickname</label>
-              <input
-                defaultValue={u.nickname}
-                onChange={(e) =>
-                  updateField(u.id, "nickname", e.target.value)
-                }
-                className="w-full"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-semibold">New Password</label>
-              <input
-                type="password"
-                placeholder="••••••"
-                onChange={(e) =>
-                  updateField(u.id, "password", e.target.value)
-                }
-                className="w-full"
-              />
-            </div>
-            <div className="flex gap-2 mt-2">
-              <button className="btn" onClick={() => saveUser(u.id)}>
-                💾 Save
-              </button>
-              {u.id !== user.id && (
-                <>
-                  <button
-                    className="btn"
-                    onClick={() => toggleAdmin(u.id, u.isAdmin)}
-                  >
-                    {u.isAdmin ? "🔽 Demote" : "🔼 Promote to Admin"}
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ background: "var(--brand-danger)" }}
-                    onClick={() => deleteUser(u.id)}
-                  >
-                    🗑 Delete
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
+export default function AdminPortal() {
+  const { user } = useApp();
+  const [users, setUsers] = useState([]);
+  const load = useCallback(() => {
+    api("/admin/users")
+      .then(setUsers)
+      .catch(() => {});
+  }, []);
+  useEffect(load, [load]);
+
+  return (
+    <div className="min-h-full">
+      <Navbar title="Admin" />
+      <div className="max-w-3xl mx-auto p-4 flex flex-col gap-4">
+        <AdminSettingsPanel />
+        <h2 className="text-xl font-bold">Users ({users.length})</h2>
+        {users.map((u) => (
+          <UserCard key={`${u.id}-${u.username}-${u.nickname}-${u.isAdmin}`} u={u} isSelf={u.id === user.id} onChanged={load} />
         ))}
       </div>
     </div>

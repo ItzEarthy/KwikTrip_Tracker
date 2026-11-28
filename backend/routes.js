@@ -1,878 +1,706 @@
 const express = require("express");
-const router = express.Router();
-const db = require("./db");
 const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const multer = require("multer");
-const path = require("path");
+const config = require("./config");
+const { rateLimit } = require("express-rate-limit");
 
-// Configure multer for file uploads
-const uploadDir = path.join(__dirname, "uploads");
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
+const RATING_FIELDS = ["Overall", "Clean", "Staff", "Hotspot", "Bathroom", "Vibe"];
+const IMAGE_TYPES = { "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp" };
+const SAFE_FILENAME = /^[A-Za-z0-9_-]+\.(jpe?g|png|gif|webp)$/i;
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  }
-});
+function createRouter({ db, auth, locations }) {
+  const router = express.Router();
+  const { requireAuth, requireAdmin } = auth;
+  const storeNumbers = new Set(locations.map((l) => String(l.storeNumber)));
+  const limitMessage = { error: "Too many requests. Please wait a few minutes and try again." };
+  // Generous overall limit (a map load is only a handful of requests) plus a strict one for logins.
+  router.use(
+    rateLimit({ windowMs: 60 * 1000, limit: config.RATE_LIMIT_PER_MIN, standardHeaders: "draft-8", legacyHeaders: false, message: limitMessage })
+  );
+  const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false, message: limitMessage });
 
-const upload = multer({
-  storage: storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|gif|webp/;
-    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-    const mimetype = allowedTypes.test(file.mimetype);
-    if (mimetype && extname) {
-      return cb(null, true);
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (req, file, cb) => cb(null, config.UPLOAD_DIR),
+      filename: (req, file, cb) =>
+        cb(null, `${Date.now()}-${crypto.randomBytes(6).toString("hex")}${IMAGE_TYPES[file.mimetype] || ".jpg"}`),
+    }),
+    limits: { fileSize: config.MAX_UPLOAD_MB * 1024 * 1024, files: 10 },
+    fileFilter: (req, file, cb) => {
+      if (IMAGE_TYPES[file.mimetype]) return cb(null, true);
+      cb(Object.assign(new Error("Only JPG, PNG, GIF or WEBP images are allowed."), { status: 400 }));
+    },
+  });
+
+  // ------------------------------------------------------------------ helpers
+
+  const toInt = (v) => {
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const getSettings = () => {
+    const out = { max_photos: "3", allow_photos: "1" };
+    db.prepare("SELECT key, value FROM app_settings").all().forEach((s) => (out[s.key] = s.value));
+    return out;
+  };
+
+  const friendIdsOf = (userId) =>
+    db
+      .prepare(
+        `SELECT CASE WHEN userId = ? THEN friendId ELSE userId END AS fid
+         FROM friends WHERE (userId = ? OR friendId = ?) AND status = 'accepted'`
+      )
+      .all(userId, userId, userId)
+      .map((r) => Number(r.fid));
+
+  const areFriends = (a, b) =>
+    !!db
+      .prepare(
+        `SELECT 1 FROM friends WHERE status = 'accepted'
+         AND ((userId = ? AND friendId = ?) OR (userId = ? AND friendId = ?))`
+      )
+      .get(a, b, b, a);
+
+  // Can `viewer` see `targetId`'s visits, stats and private review content?
+  const canView = (viewer, targetId) =>
+    viewer.isAdmin || Number(viewer.id) === Number(targetId) || areFriends(viewer.id, targetId);
+
+  const unlinkUpload = (filePath) => {
+    const name = path.basename(String(filePath));
+    const full = path.join(config.UPLOAD_DIR, name);
+    try {
+      if (fs.existsSync(full)) fs.unlinkSync(full);
+    } catch (e) {
+      console.error("Could not delete upload:", name.replace(/[^w.-]/g, "_"), e.code || "error");
     }
-    cb(new Error("Only image files are allowed"));
-  }
-});
+  };
 
-// Load static location data
-const locations = JSON.parse(fs.readFileSync("locations.json"));
+  const discardUploads = (files) => (files || []).forEach((f) => unlinkUpload(f.filename));
 
-// --- GET all locations ---
-router.get("/locations", (req, res) => {
-  res.json(locations);
-});
+  // Deletes a visit plus its review and photos. Returns the photo files to remove.
+  const deleteVisitRows = (visitId) => {
+    const reviewIds = db.prepare("SELECT id FROM reviews WHERE visitId = ?").all(visitId).map((r) => r.id);
+    const files = [];
+    for (const rid of reviewIds) {
+      db.prepare("SELECT filePath FROM photos WHERE reviewId = ?").all(rid).forEach((p) => files.push(p.filePath));
+      db.prepare("DELETE FROM photos WHERE reviewId = ?").run(rid);
+    }
+    db.prepare("DELETE FROM reviews WHERE visitId = ?").run(visitId);
+    db.prepare("DELETE FROM visits WHERE id = ?").run(visitId);
+    return files;
+  };
 
-// --- POST user location (accepts { userId?, latitude, longitude, timestamp? }) ---
-router.post("/user-locations", express.json(), (req, res) => {
-  const { userId, latitude, longitude, timestamp } = req.body;
+  const reviewWithPhotos = (r) => ({
+    id: r.id,
+    visitId: r.visitId,
+    userId: r.userId,
+    storeNumber: r.storeNumber,
+    nickname: r.nickname,
+    ratings: {
+      overall: r.ratingOverall,
+      clean: r.ratingClean,
+      staff: r.ratingStaff,
+      hotspot: r.ratingHotspot,
+      bathroom: r.ratingBathroom,
+      vibe: r.ratingVibe,
+    },
+    comment: r.comment,
+    photos: db.prepare("SELECT id, filePath, uploadedAt FROM photos WHERE reviewId = ? ORDER BY id").all(r.id),
+    createdAt: r.createdAt,
+  });
 
-  if (typeof latitude !== "number" || typeof longitude !== "number") {
-    return res.status(400).json({ error: "latitude and longitude are required and must be numbers." });
-  }
+  const validUsername = (u) => typeof u === "string" && /^[A-Za-z0-9_.-]{3,32}$/.test(u);
+  const validPassword = (p) => typeof p === "string" && p.length >= 6 && p.length <= 200;
+  const cleanNickname = (n) => (typeof n === "string" ? n.trim().slice(0, 40) : "");
 
-  const ts = timestamp || new Date().toISOString();
-  const stmt = db.prepare(
-    "INSERT INTO user_locations (userId, latitude, longitude, timestamp) VALUES (?, ?, ?, ?)"
-  );
-  const result = stmt.run(userId || null, latitude, longitude, ts);
-  res.json({ success: true, id: result.lastInsertRowid });
-});
+  const publicUser = (u) => ({ id: u.id, username: u.username, nickname: u.nickname, isAdmin: !!u.isAdmin });
 
-// --- GET user locations (optionally filter by `userId`, provide `limit`) ---
-router.get("/user-locations", (req, res) => {
-  const { userId, limit } = req.query;
-  let q = "SELECT id, userId, latitude, longitude, timestamp FROM user_locations";
-  const params = [];
-  if (userId) {
-    q += " WHERE userId = ?";
-    params.push(userId);
-  }
-  q += " ORDER BY timestamp DESC";
-  if (limit) {
-    q += " LIMIT ?";
-    params.push(parseInt(limit, 10) || 100);
-  }
+  // --------------------------------------------------------------- public
 
-  const stmt = db.prepare(q);
-  const rows = params.length ? stmt.all(...params) : stmt.all();
-  res.json(rows);
-});
+  router.get("/health", (req, res) => res.json({ ok: true }));
 
-// --- GET visits for a user ---
-router.get("/visits/:userId", (req, res) => {
-  const { userId } = req.params;
-  const visits = db
-    .prepare(
-      `
-      SELECT visits.id, visits.storeNumber, visits.visitDate, users.nickname
-      FROM visits
-      JOIN users ON users.id = visits.userId
-      WHERE visits.userId = ?
-      ORDER BY visits.visitDate DESC
-    `
-    )
-    .all(userId);
-  res.json(visits);
-});
+  router.get("/locations", (req, res) => res.json(locations));
 
-// --- POST a new visit ---
-router.post("/visits", express.json(), (req, res) => {
-  const { userId, storeNumber } = req.body;
-  const visitDate = req.body.visitDate || new Date().toISOString();
-  const stmt = db.prepare(
-    "INSERT INTO visits (userId, storeNumber, visitDate) VALUES (?, ?, ?)"
-  );
-  const result = stmt.run(userId, storeNumber, visitDate);
-  res.json({ success: true, id: result.lastInsertRowid });
-});
+  router.post("/register", authLimiter, async (req, res) => {
+    const { username, password } = req.body || {};
+    const nickname = cleanNickname(req.body?.nickname) || username;
+    if (!validUsername(username)) {
+      return res.status(400).json({ error: "Username must be 3-32 characters: letters, numbers, . _ or -" });
+    }
+    if (!validPassword(password)) return res.status(400).json({ error: "Password must be at least 6 characters." });
 
-// --- POST /register ---
-router.post("/register", express.json(), async (req, res) => {
-  const { username, password, nickname } = req.body;
+    const exists = db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE").get(username);
+    if (exists) return res.status(400).json({ error: "That username is taken." });
 
-  const exists = db
-    .prepare("SELECT id FROM users WHERE username = ?")
-    .get(username);
-  if (exists) {
-    return res.status(400).json({ error: "Username already exists." });
-  }
-
-  const hashedPassword = await bcrypt.hash(password, 10);
-  const result = db
-    .prepare(
-      "INSERT INTO users (username, password, nickname) VALUES (?, ?, ?)"
-    )
-    .run(username, hashedPassword, nickname);
-
-  res.json({ id: result.lastInsertRowid, nickname });
-});
-
-// --- POST /login ---
-router.post("/login", express.json(), (req, res) => {
-  const { username, password } = req.body;
-
-  const user = db
-    .prepare(
-      "SELECT id, nickname, password, isAdmin FROM users WHERE username = ?"
-    )
-    .get(username);
-
-  if (!user) {
-    return res.status(401).json({ error: "Invalid credentials." });
-  }
-
-  const match = bcrypt.compareSync(password, user.password);
-  if (!match) {
-    return res.status(401).json({ error: "Invalid credentials." });
-  }
-
-  res.json({ id: user.id, nickname: user.nickname, isAdmin: user.isAdmin });
-});
-
-// --- GET all users ---
-router.get("/users", (req, res) => {
-  const users = db.prepare("SELECT id, nickname FROM users").all();
-  res.json(users);
-});
-
-// --- GET visits summary for all users ---
-router.get("/visits", (req, res) => {
-  const visits = db
-    .prepare(
-      `
-      SELECT visits.userId, users.nickname, COUNT(*) as visitCount
-      FROM visits
-      JOIN users ON users.id = visits.userId
-      GROUP BY visits.userId
-    `
-    )
-    .all();
-  res.json(visits);
-});
-
-// --- GET user stats ---
-router.get("/stats/:userId", (req, res) => {
-  const { userId } = req.params;
-  const total = locations.length;
-  const visited = db
-    .prepare("SELECT COUNT(*) as count FROM visits WHERE userId = ?")
-    .get(userId).count;
-  const percent = total ? Math.round((visited / total) * 100) : 0;
-  res.json({ total, visited, percent });
-});
-
-// --- DELETE a visit ---
-router.delete("/visits/:userId/:storeNumber", (req, res) => {
-  const { userId, storeNumber } = req.params;
-  const stmt = db.prepare(
-    "DELETE FROM visits WHERE userId = ? AND storeNumber = ?"
-  );
-  stmt.run(userId, storeNumber);
-  res.json({ success: true });
-});
-
-// --- PUT /users/:id/nickname ---
-router.put("/users/:id/nickname", express.json(), (req, res) => {
-  const { id } = req.params;
-  const { nickname } = req.body;
-
-  if (!nickname) {
-    return res.status(400).json({ error: "Nickname is required." });
-  }
-
-  const result = db
-    .prepare("UPDATE users SET nickname = ? WHERE id = ?")
-    .run(nickname, id);
-  res.json({ success: result.changes > 0 });
-});
-
-// --- POST /users/:id/reset-password (secure) ---
-router.post("/users/:id/reset-password", express.json(), (req, res) => {
-  const { id } = req.params;
-  const { newPassword } = req.body;
-
-  if (!newPassword || newPassword.length < 6) {
-    return res
-      .status(400)
-      .json({ error: "Password must be at least 6 characters." });
-  }
-
-  const hashed = bcrypt.hashSync(newPassword, 10);
-  db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hashed, id);
-
-  res.json({ success: true });
-});
-
-// --- Middleware to check admin status ---
-function requireAdmin(req, res, next) {
-  const { userId } = req.query;
-  const user = db.prepare("SELECT isAdmin FROM users WHERE id = ?").get(userId);
-  if (!user || user.isAdmin !== 1) {
-    return res.status(403).json({ error: "Admin access required." });
-  }
-  next();
-}
-
-// --- Admin: GET recent user locations ---
-router.get("/admin/user-locations", requireAdmin, (req, res) => {
-  const rows = db
-    .prepare("SELECT id, userId, latitude, longitude, timestamp FROM user_locations ORDER BY timestamp DESC LIMIT 1000")
-    .all();
-  res.json(rows);
-});
-
-// --- GET all users (admin only) ---
-router.get("/admin/users", requireAdmin, (req, res) => {
-  const users = db
-    .prepare("SELECT id, username, nickname, isAdmin FROM users")
-    .all();
-  res.json(users);
-});
-
-// --- PUT promote/demote user ---
-router.put(
-  "/admin/users/:id/role",
-  express.json(),
-  requireAdmin,
-  (req, res) => {
-    const { id } = req.params;
-    const { isAdmin } = req.body;
+    const hash = await bcrypt.hash(password, 10);
     const result = db
-      .prepare("UPDATE users SET isAdmin = ? WHERE id = ?")
-      .run(isAdmin ? 1 : 0, id);
-    res.json({ success: result.changes > 0 });
-  }
-);
+      .prepare("INSERT INTO users (username, password, nickname, isAdmin) VALUES (?, ?, ?, 0)")
+      .run(username, hash, nickname);
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(result.lastInsertRowid);
+    auth.setSessionCookie(req, res, user);
+    res.status(201).json(publicUser(user));
+  });
 
-// PUT /admin/users/:id/username
-router.put("/admin/users/:id/username", express.json(), requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const { username } = req.body;
-  if (!username) return res.status(400).json({ error: "Username is required." });
+  router.post("/login", authLimiter, async (req, res) => {
+    const { username, password } = req.body || {};
+    if (typeof username !== "string" || typeof password !== "string") {
+      return res.status(400).json({ error: "Username and password are required." });
+    }
+    const user = db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(username.trim());
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return res.status(401).json({ error: "Invalid username or password." });
+    }
+    auth.setSessionCookie(req, res, user);
+    // Nudge anyone still on a well-known default password to change it.
+    const mustChangePassword = password === "admin" || password.toLowerCase() === user.username.toLowerCase();
+    res.json({ ...publicUser(user), mustChangePassword });
+  });
 
-  const result = db.prepare("UPDATE users SET username = ? WHERE id = ?").run(username, id);
-  res.json({ success: result.changes > 0 });
-});
+  router.post("/logout", (req, res) => {
+    auth.clearSessionCookie(res);
+    res.json({ success: true });
+  });
 
-// POST /admin/users/:id/password
-router.post("/admin/users/:id/password", express.json(), requireAdmin, async (req, res) => {
-  const { id } = req.params;
-  const { newPassword } = req.body;
+  // ------------------------------------------------------- everything below needs a session
+  router.use(requireAuth);
 
-  if (!newPassword || newPassword.length < 6) {
-    return res.status(400).json({ error: "Password must be at least 6 characters." });
-  }
+  router.get("/me", (req, res) => res.json(req.user));
 
-  const hashed = await bcrypt.hash(newPassword, 10);
-  const result = db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hashed, id);
-  res.json({ success: result.changes > 0 });
-});
+  router.put("/me", (req, res) => {
+    const nickname = cleanNickname(req.body?.nickname);
+    if (!nickname) return res.status(400).json({ error: "Nickname is required." });
+    db.prepare("UPDATE users SET nickname = ? WHERE id = ?").run(nickname, req.user.id);
+    res.json({ ...req.user, nickname });
+  });
 
-// GET /users/:id/is-admin
-router.get("/users/:id/is-admin", (req, res) => {
-  const { id } = req.params;
-  const user = db.prepare("SELECT isAdmin FROM users WHERE id = ?").get(id);
+  router.post("/me/password", async (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
+    if (!(await bcrypt.compare(String(currentPassword || ""), user.password))) {
+      return res.status(400).json({ error: "Current password is incorrect." });
+    }
+    if (!validPassword(newPassword)) return res.status(400).json({ error: "Password must be at least 6 characters." });
+    const hash = await bcrypt.hash(newPassword, 10);
+    db.prepare("UPDATE users SET password = ?, sessionVersion = COALESCE(sessionVersion, 0) + 1 WHERE id = ?").run(hash, req.user.id);
+    // Keep this device signed in with a fresh session.
+    auth.setSessionCookie(req, res, db.prepare("SELECT id, sessionVersion FROM users WHERE id = ?").get(req.user.id));
+    res.json({ success: true });
+  });
 
-  if (!user) {
-    return res.status(404).json({ error: "User not found." });
-  }
+  // Location history left over from the old always-on GPS logging.
+  router.get("/me/location-history", (req, res) => {
+    const n = db.prepare("SELECT count(*) AS n FROM user_locations WHERE userId = ?").get(String(req.user.id)).n;
+    res.json({ count: n });
+  });
 
-  res.json({ isAdmin: !!user.isAdmin });
-});
+  router.delete("/me/location-history", (req, res) => {
+    const r = db.prepare("DELETE FROM user_locations WHERE userId = ?").run(String(req.user.id));
+    res.json({ success: true, deleted: r.changes });
+  });
 
-// --- DELETE user ---
-router.delete("/admin/users/:id", requireAdmin, (req, res) => {
-  const { id } = req.params;
-  const result = db.prepare("DELETE FROM users WHERE id = ?").run(id);
-  res.json({ success: result.changes > 0 });
-});
+  router.get("/settings", (req, res) => {
+    const s = getSettings();
+    res.json({ max_photos: toInt(s.max_photos) || 3, allow_photos: s.allow_photos === "1" });
+  });
 
-// ============================================
-// FRIEND MANAGEMENT ROUTES
-// ============================================
+  router.get("/users/search", (req, res) => {
+    const q = String(req.query.query || "").trim();
+    const params = [req.user.id];
+    let sql = "SELECT id, nickname FROM users WHERE id != ?";
+    if (q) {
+      sql += " AND (nickname LIKE ? OR username LIKE ?)";
+      params.push(`%${q}%`, `%${q}%`);
+    }
+    sql += " ORDER BY nickname COLLATE NOCASE LIMIT 100";
+    const linked = new Set(
+      db
+        .prepare("SELECT friendId AS id FROM friends WHERE userId = ? UNION SELECT userId FROM friends WHERE friendId = ?")
+        .all(req.user.id, req.user.id)
+        .map((r) => Number(r.id))
+    );
+    res.json(db.prepare(sql).all(...params).filter((u) => !linked.has(Number(u.id))));
+  });
 
-// --- GET friends for a user ---
-router.get("/friends/:userId", (req, res) => {
-  const { userId } = req.params;
-  
-  const friends = db.prepare(`
-    SELECT 
-      u.id, 
-      u.nickname,
-      f.status,
-      f.requestedAt,
-      f.id as friendshipId
-    FROM friends f
-    JOIN users u ON (
-      (f.userId = ? AND u.id = f.friendId) OR 
-      (f.friendId = ? AND u.id = f.userId)
-    )
-    WHERE (f.userId = ? OR f.friendId = ?) AND f.status = 'accepted'
-  `).all(userId, userId, userId, userId);
-  
-  res.json(friends);
-});
+  // All reviews written by a user (self, friend or admin), keyed by visitId.
+  router.get("/users/:id/reviews", (req, res) => {
+    const targetId = toInt(req.params.id);
+    if (!targetId || !canView(req.user, targetId)) return res.status(403).json({ error: "Not allowed." });
+    const rows = db
+      .prepare("SELECT r.*, u.nickname FROM reviews r JOIN users u ON u.id = r.userId WHERE r.userId = ?")
+      .all(targetId);
+    const out = {};
+    rows.forEach((r) => (out[r.visitId] = reviewWithPhotos(r)));
+    res.json(out);
+  });
 
-// --- GET pending friend requests (incoming) ---
-router.get("/friend-requests/:userId", (req, res) => {
-  const { userId } = req.params;
-  
-  const requests = db.prepare(`
-    SELECT 
-      u.id, 
-      u.nickname,
-      f.requestedAt,
-      f.id as friendshipId
-    FROM friends f
-    JOIN users u ON u.id = f.userId
-    WHERE f.friendId = ? AND f.status = 'pending'
-  `).all(userId);
-  
-  res.json(requests);
-});
+  router.get("/users/:id", (req, res) => {
+    const u = db.prepare("SELECT id, nickname FROM users WHERE id = ?").get(toInt(req.params.id));
+    if (!u) return res.status(404).json({ error: "User not found." });
+    res.json(u);
+  });
 
-// --- GET sent friend requests (outgoing) ---
-router.get("/friend-requests-sent/:userId", (req, res) => {
-  const { userId } = req.params;
-  
-  const requests = db.prepare(`
-    SELECT 
-      u.id, 
-      u.nickname,
-      f.requestedAt,
-      f.id as friendshipId
-    FROM friends f
-    JOIN users u ON u.id = f.friendId
-    WHERE f.userId = ? AND f.status = 'pending'
-  `).all(userId);
-  
-  res.json(requests);
-});
+  // ---------------------------------------------------------------- visits
 
-// --- POST send friend request ---
-router.post("/friend-request", express.json(), (req, res) => {
-  const { userId, friendId } = req.body;
-  
-  if (!userId || !friendId) {
-    return res.status(400).json({ error: "userId and friendId are required." });
-  }
-  
-  if (userId === friendId) {
-    return res.status(400).json({ error: "Cannot add yourself as a friend." });
-  }
-  
-  // Check if friendship already exists
-  const existing = db.prepare(
-    "SELECT * FROM friends WHERE (userId = ? AND friendId = ?) OR (userId = ? AND friendId = ?)"
-  ).get(userId, friendId, friendId, userId);
-  
-  if (existing) {
-    return res.status(400).json({ error: "Friend request already exists." });
-  }
-  
-  const result = db.prepare(
-    "INSERT INTO friends (userId, friendId, status, requestedAt) VALUES (?, ?, 'pending', ?)"
-  ).run(userId, friendId, new Date().toISOString());
-  
-  res.json({ success: true, id: result.lastInsertRowid });
-});
+  router.get("/visits/:userId", (req, res) => {
+    const targetId = toInt(req.params.userId);
+    if (!targetId || !canView(req.user, targetId)) return res.status(403).json({ error: "Not allowed." });
+    const visits = db
+      .prepare(
+        `SELECT v.id, v.storeNumber, v.visitDate,
+                (SELECT id FROM reviews r WHERE r.visitId = v.id) AS reviewId
+         FROM visits v WHERE v.userId = ? ORDER BY v.visitDate DESC, v.id DESC`
+      )
+      .all(String(targetId));
+    res.json(visits);
+  });
 
-// --- PUT accept/decline friend request ---
-router.put("/friend-request/:id", express.json(), (req, res) => {
-  const { id } = req.params;
-  const { action } = req.body; // 'accept' or 'decline'
-  
-  if (action === 'accept') {
-    const result = db.prepare(
-      "UPDATE friends SET status = 'accepted' WHERE id = ?"
-    ).run(id);
-    res.json({ success: result.changes > 0 });
-  } else if (action === 'decline') {
-    const result = db.prepare("DELETE FROM friends WHERE id = ?").run(id);
-    res.json({ success: result.changes > 0 });
-  } else {
+  router.post("/visits", (req, res) => {
+    const storeNumber = String(req.body?.storeNumber || "");
+    if (!storeNumbers.has(storeNumber)) return res.status(400).json({ error: "Unknown store." });
+    const result = db
+      .prepare("INSERT INTO visits (userId, storeNumber, visitDate) VALUES (?, ?, ?)")
+      .run(String(req.user.id), storeNumber, new Date().toISOString());
+    res.status(201).json({ success: true, id: result.lastInsertRowid });
+  });
+
+  router.delete("/visits/:visitId", (req, res) => {
+    const visit = db.prepare("SELECT * FROM visits WHERE id = ?").get(toInt(req.params.visitId));
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+    if (Number(visit.userId) !== Number(req.user.id) && !req.user.isAdmin) {
+      return res.status(403).json({ error: "Not allowed." });
+    }
+    const files = db.transaction(() => deleteVisitRows(visit.id))();
+    files.forEach(unlinkUpload);
+    res.json({ success: true });
+  });
+
+  router.get("/stats/:userId", (req, res) => {
+    const targetId = toInt(req.params.userId);
+    if (!targetId || !canView(req.user, targetId)) return res.status(403).json({ error: "Not allowed." });
+    const row = db
+      .prepare("SELECT COUNT(DISTINCT storeNumber) AS stores, COUNT(*) AS visits FROM visits WHERE userId = ?")
+      .get(String(targetId));
+    const total = locations.length;
+    res.json({
+      total,
+      visited: row.stores,
+      totalVisits: row.visits,
+      percent: total ? Math.round((row.stores / total) * 1000) / 10 : 0,
+    });
+  });
+
+  // --------------------------------------------------------------- friends
+
+  router.get("/friends", (req, res) => {
+    const me = req.user.id;
+    const rows = db
+      .prepare(
+        `SELECT u.id, u.nickname, f.requestedAt, f.id AS friendshipId,
+                (SELECT COUNT(DISTINCT storeNumber) FROM visits v WHERE v.userId = CAST(u.id AS TEXT)) AS visited,
+                (SELECT COUNT(*) FROM visits v WHERE v.userId = CAST(u.id AS TEXT)) AS totalVisits,
+                (SELECT MAX(visitDate) FROM visits v WHERE v.userId = CAST(u.id AS TEXT)) AS lastVisit
+         FROM friends f
+         JOIN users u ON u.id = CASE WHEN f.userId = ? THEN f.friendId ELSE f.userId END
+         WHERE (f.userId = ? OR f.friendId = ?) AND f.status = 'accepted'
+         ORDER BY u.nickname COLLATE NOCASE`
+      )
+      .all(me, me, me);
+    res.json(rows);
+  });
+
+  router.get("/friend-requests", (req, res) => {
+    res.json(
+      db
+        .prepare(
+          `SELECT u.id, u.nickname, f.requestedAt, f.id AS friendshipId
+           FROM friends f JOIN users u ON u.id = f.userId
+           WHERE f.friendId = ? AND f.status = 'pending' ORDER BY f.requestedAt DESC`
+        )
+        .all(req.user.id)
+    );
+  });
+
+  router.get("/friend-requests/sent", (req, res) => {
+    res.json(
+      db
+        .prepare(
+          `SELECT u.id, u.nickname, f.requestedAt, f.id AS friendshipId
+           FROM friends f JOIN users u ON u.id = f.friendId
+           WHERE f.userId = ? AND f.status = 'pending' ORDER BY f.requestedAt DESC`
+        )
+        .all(req.user.id)
+    );
+  });
+
+  router.post("/friend-request", (req, res) => {
+    const me = req.user.id;
+    const friendId = toInt(req.body?.friendId);
+    if (!friendId || friendId === me) return res.status(400).json({ error: "Pick someone else to add." });
+    if (!db.prepare("SELECT id FROM users WHERE id = ?").get(friendId)) {
+      return res.status(404).json({ error: "User not found." });
+    }
+    const existing = db
+      .prepare("SELECT * FROM friends WHERE (userId = ? AND friendId = ?) OR (userId = ? AND friendId = ?)")
+      .get(me, friendId, friendId, me);
+    if (existing) {
+      // They already asked us: treat this as accepting.
+      if (existing.status === "pending" && existing.friendId === me) {
+        db.prepare("UPDATE friends SET status = 'accepted' WHERE id = ?").run(existing.id);
+        return res.json({ success: true, accepted: true });
+      }
+      return res.status(400).json({ error: existing.status === "accepted" ? "You're already friends." : "Request already sent." });
+    }
+    const result = db
+      .prepare("INSERT INTO friends (userId, friendId, status, requestedAt) VALUES (?, ?, 'pending', ?)")
+      .run(me, friendId, new Date().toISOString());
+    res.status(201).json({ success: true, id: result.lastInsertRowid });
+  });
+
+  router.put("/friend-request/:id", (req, res) => {
+    const me = req.user.id;
+    const row = db.prepare("SELECT * FROM friends WHERE id = ? AND status = 'pending'").get(toInt(req.params.id));
+    if (!row) return res.status(404).json({ error: "Request not found." });
+    const action = req.body?.action;
+    if (action === "accept") {
+      if (row.friendId !== me) return res.status(403).json({ error: "Only the recipient can accept." });
+      db.prepare("UPDATE friends SET status = 'accepted' WHERE id = ?").run(row.id);
+      return res.json({ success: true });
+    }
+    if (action === "decline") {
+      if (row.friendId !== me && row.userId !== me) return res.status(403).json({ error: "Not allowed." });
+      db.prepare("DELETE FROM friends WHERE id = ?").run(row.id);
+      return res.json({ success: true });
+    }
     res.status(400).json({ error: "Invalid action. Use 'accept' or 'decline'." });
-  }
-});
+  });
 
-// --- DELETE remove friend ---
-router.delete("/friends/:friendshipId", (req, res) => {
-  const { friendshipId } = req.params;
-  
-  const result = db.prepare("DELETE FROM friends WHERE id = ?").run(friendshipId);
-  res.json({ success: result.changes > 0 });
-});
+  router.delete("/friends/:friendshipId", (req, res) => {
+    const me = req.user.id;
+    const row = db.prepare("SELECT * FROM friends WHERE id = ?").get(toInt(req.params.friendshipId));
+    if (!row) return res.status(404).json({ error: "Friendship not found." });
+    if (row.userId !== me && row.friendId !== me) return res.status(403).json({ error: "Not allowed." });
+    db.prepare("DELETE FROM friends WHERE id = ?").run(row.id);
+    res.json({ success: true });
+  });
 
-// --- GET search users (exclude self and existing friends) ---
-router.get("/users/search/:userId", (req, res) => {
-  const { userId } = req.params;
-  const { query } = req.query;
-  
-  let sql = `
-    SELECT u.id, u.nickname 
-    FROM users u
-    WHERE u.id != ?
-  `;
-  
-  const params = [userId];
-  
-  if (query) {
-    sql += " AND (u.nickname LIKE ? OR u.username LIKE ?)";
-    params.push(`%${query}%`, `%${query}%`);
-  }
-  
-  sql += " LIMIT 20";
-  
-  const users = db.prepare(sql).all(...params);
-  
-  // Filter out existing friends/requests
-  const existingFriends = db.prepare(`
-    SELECT friendId as id FROM friends WHERE userId = ?
-    UNION
-    SELECT userId as id FROM friends WHERE friendId = ?
-  `).all(userId, userId).map(f => f.id);
-  
-  const filtered = users.filter(u => !existingFriends.includes(u.id));
-  
-  res.json(filtered);
-});
+  // Recent visits by friends, each with that friend's own review (if any).
+  router.get("/friends/activity", (req, res) => {
+    const ids = friendIdsOf(req.user.id);
+    if (!ids.length) return res.json([]);
+    const limit = Math.min(toInt(req.query.limit) || 15, 50);
+    const ph = ids.map(() => "?").join(",");
+    const visits = db
+      .prepare(
+        `SELECT v.id AS visitId, v.storeNumber, v.visitDate, u.id AS friendId, u.nickname AS friendNickname,
+                (SELECT COUNT(*) FROM visits v2 WHERE v2.userId = v.userId AND v2.id <= v.id) AS visitNumber
+         FROM visits v JOIN users u ON u.id = v.userId
+         WHERE v.userId IN (${ph})
+         ORDER BY v.visitDate DESC, v.id DESC LIMIT ?`
+      )
+      .all(...ids.map(String), limit);
+    const reviewStmt = db.prepare(
+      "SELECT r.*, u.nickname FROM reviews r JOIN users u ON u.id = r.userId WHERE r.visitId = ?"
+    );
+    res.json(
+      visits.map((v) => {
+        const r = reviewStmt.get(v.visitId);
+        return { ...v, isFirst: v.visitNumber === 1, review: r ? reviewWithPhotos(r) : null };
+      })
+    );
+  });
 
-// ============================================
-// REVIEW & PHOTO ROUTES
-// ============================================
+  // --------------------------------------------------------------- reviews
 
-// --- POST /visits/:id/review (Add or update review with optional photos) ---
-router.post("/visits/:id/review", upload.array("photos", 10), async (req, res) => {
-  const { id: visitId } = req.params;
-  const { userId, storeNumber, comment, ratingOverall, ratingClean, ratingStaff, ratingHotspot, ratingBathroom, ratingVibe } = req.body;
+  router.get("/visits/:visitId/review", (req, res) => {
+    const visit = db.prepare("SELECT * FROM visits WHERE id = ?").get(toInt(req.params.visitId));
+    if (!visit) return res.status(404).json({ error: "Visit not found." });
+    if (!canView(req.user, visit.userId)) return res.status(403).json({ error: "Not allowed." });
+    const r = db
+      .prepare("SELECT r.*, u.nickname FROM reviews r JOIN users u ON u.id = r.userId WHERE r.visitId = ?")
+      .get(visit.id);
+    res.json(r ? reviewWithPhotos(r) : null);
+  });
 
-  try {
-    // Check if visit exists
-    const visit = db.prepare("SELECT * FROM visits WHERE id = ?").get(visitId);
-    if (!visit) {
-      return res.status(404).json({ error: "Visit not found." });
+  router.post("/visits/:visitId/review", upload.array("photos", 10), (req, res) => {
+    const files = Array.isArray(req.files) ? req.files : [];
+    const fail = (status, error) => {
+      discardUploads(files);
+      res.status(status).json({ error });
+    };
+
+    const visit = db.prepare("SELECT * FROM visits WHERE id = ?").get(toInt(req.params.visitId));
+    if (!visit) return fail(404, "Visit not found.");
+    if (Number(visit.userId) !== Number(req.user.id)) return fail(403, "You can only review your own visits.");
+
+    const settings = getSettings();
+    const allowPhotos = settings.allow_photos === "1";
+    const maxPhotos = toInt(settings.max_photos) || 3;
+    if (!allowPhotos && files.length) return fail(400, "Photo uploads are currently disabled.");
+
+    const ratings = {};
+    for (const f of RATING_FIELDS) {
+      const raw = req.body[`rating${f}`];
+      if (raw === undefined || raw === "" || raw === null) {
+        ratings[f] = null;
+        continue;
+      }
+      const n = toInt(raw);
+      if (!n || n < 1 || n > 5) return fail(400, `Rating "${f}" must be 1-5.`);
+      ratings[f] = n;
     }
-
-    // Verify the visit belongs to this user
-    if (visit.userId != userId) {
-      return res.status(403).json({ error: "Unauthorized." });
-    }
-
-    // Check app settings for photo uploads
-    const allowPhotosSettings = db.prepare("SELECT value FROM app_settings WHERE key = 'allow_photos'").get();
-    const maxPhotosSettings = db.prepare("SELECT value FROM app_settings WHERE key = 'max_photos'").get();
-    
-    const allowPhotos = allowPhotosSettings ? parseInt(allowPhotosSettings.value) === 1 : true;
-    const maxPhotos = maxPhotosSettings ? parseInt(maxPhotosSettings.value) : 3;
-
-    if (!allowPhotos && req.files && req.files.length > 0) {
-      // Delete uploaded files if photos are not allowed
-      req.files.forEach(file => fs.unlinkSync(file.path));
-      return res.status(400).json({ error: "Photo uploads are currently disabled." });
-    }
-
-    // Check if review already exists for this visit
-    const existingReview = db.prepare("SELECT id FROM reviews WHERE visitId = ?").get(visitId);
+    const comment = typeof req.body.comment === "string" ? req.body.comment.trim().slice(0, 2000) || null : null;
+    const removeIds = String(req.body.removePhotoIds || "")
+      .split(",")
+      .map(toInt)
+      .filter(Boolean);
 
     let reviewId;
-    if (existingReview) {
-      // Update existing review
-      db.prepare(`
-        UPDATE reviews 
-        SET comment = ?, ratingOverall = ?, ratingClean = ?, ratingStaff = ?, 
-            ratingHotspot = ?, ratingBathroom = ?, ratingVibe = ?, createdAt = ?
-        WHERE visitId = ?
-      `).run(
-        comment || null,
-        ratingOverall || null,
-        ratingClean || null,
-        ratingStaff || null,
-        ratingHotspot || null,
-        ratingBathroom || null,
-        ratingVibe || null,
-        new Date().toISOString(),
-        visitId
-      );
-      reviewId = existingReview.id;
-    } else {
-      // Create new review
-      const result = db.prepare(`
-        INSERT INTO reviews (visitId, userId, storeNumber, comment, ratingOverall, ratingClean, 
-                            ratingStaff, ratingHotspot, ratingBathroom, ratingVibe, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        visitId,
-        userId,
-        storeNumber,
-        comment || null,
-        ratingOverall || null,
-        ratingClean || null,
-        ratingStaff || null,
-        ratingHotspot || null,
-        ratingBathroom || null,
-        ratingVibe || null,
-        new Date().toISOString()
-      );
-      reviewId = result.lastInsertRowid;
-    }
-
-    // Handle photo uploads
-    if (req.files && req.files.length > 0) {
-      // Check existing photo count
-      const existingPhotoCount = db.prepare("SELECT COUNT(*) as count FROM photos WHERE reviewId = ?").get(reviewId).count;
-      const availableSlots = maxPhotos - existingPhotoCount;
-
-      if (availableSlots <= 0) {
-        // Delete all uploaded files
-        req.files.forEach(file => fs.unlinkSync(file.path));
-        return res.status(400).json({ error: `Maximum of ${maxPhotos} photos allowed per review.` });
+    let removedFiles = [];
+    let skipped = 0;
+    db.transaction(() => {
+      const existing = db.prepare("SELECT id FROM reviews WHERE visitId = ?").get(visit.id);
+      const values = RATING_FIELDS.map((f) => ratings[f]);
+      if (existing) {
+        db.prepare(
+          `UPDATE reviews SET comment = ?, ratingOverall = ?, ratingClean = ?, ratingStaff = ?,
+                  ratingHotspot = ?, ratingBathroom = ?, ratingVibe = ? WHERE id = ?`
+        ).run(comment, ...values, existing.id);
+        reviewId = existing.id;
+      } else {
+        reviewId = db
+          .prepare(
+            `INSERT INTO reviews (visitId, userId, storeNumber, comment, ratingOverall, ratingClean,
+                                  ratingStaff, ratingHotspot, ratingBathroom, ratingVibe, createdAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(visit.id, req.user.id, visit.storeNumber, comment, ...values, new Date().toISOString()).lastInsertRowid;
       }
 
-      const photosToSave = req.files.slice(0, availableSlots);
-      const photosToDelete = req.files.slice(availableSlots);
-
-      // Delete excess files
-      photosToDelete.forEach(file => fs.unlinkSync(file.path));
-
-      // Save photo records
-      const photoInsert = db.prepare(`
-        INSERT INTO photos (reviewId, filePath, uploadedAt)
-        VALUES (?, ?, ?)
-      `);
-
-      photosToSave.forEach(file => {
-        photoInsert.run(reviewId, file.filename, new Date().toISOString());
-      });
-    }
-
-    res.json({ success: true, reviewId });
-  } catch (error) {
-    // Clean up uploaded files on error
-    if (req.files) {
-      req.files.forEach(file => {
-        if (fs.existsSync(file.path)) {
-          fs.unlinkSync(file.path);
+      for (const pid of removeIds) {
+        const p = db.prepare("SELECT * FROM photos WHERE id = ? AND reviewId = ?").get(pid, reviewId);
+        if (p) {
+          db.prepare("DELETE FROM photos WHERE id = ?").run(pid);
+          removedFiles.push(p.filePath);
         }
-      });
-    }
-    console.error("Error creating review:", error);
-    res.status(500).json({ error: error.message });
-  }
-});
+      }
 
-// --- GET /locations/:storeNumber/stats (Public average ratings) ---
-router.get("/locations/:storeNumber/stats", (req, res) => {
-  const { storeNumber } = req.params;
+      const have = db.prepare("SELECT COUNT(*) AS n FROM photos WHERE reviewId = ?").get(reviewId).n;
+      const slots = Math.max(0, maxPhotos - have);
+      const insert = db.prepare("INSERT INTO photos (reviewId, filePath, uploadedAt) VALUES (?, ?, ?)");
+      files.slice(0, slots).forEach((f) => insert.run(reviewId, f.filename, new Date().toISOString()));
+      skipped = Math.max(0, files.length - slots);
+    })();
 
-  const stats = db.prepare(`
-    SELECT 
-      COUNT(*) as totalReviews,
-      AVG(ratingOverall) as avgOverall,
-      AVG(ratingClean) as avgClean,
-      AVG(ratingStaff) as avgStaff,
-      AVG(ratingHotspot) as avgHotspot,
-      AVG(ratingBathroom) as avgBathroom,
-      AVG(ratingVibe) as avgVibe
-    FROM reviews
-    WHERE storeNumber = ? AND (
-      ratingOverall IS NOT NULL OR
-      ratingClean IS NOT NULL OR
-      ratingStaff IS NOT NULL OR
-      ratingHotspot IS NOT NULL OR
-      ratingBathroom IS NOT NULL OR
-      ratingVibe IS NOT NULL
-    )
-  `).get(storeNumber);
-
-  res.json({
-    storeNumber,
-    totalReviews: stats.totalReviews || 0,
-    ratings: {
-      overall: stats.avgOverall ? parseFloat(stats.avgOverall.toFixed(2)) : null,
-      clean: stats.avgClean ? parseFloat(stats.avgClean.toFixed(2)) : null,
-      staff: stats.avgStaff ? parseFloat(stats.avgStaff.toFixed(2)) : null,
-      hotspot: stats.avgHotspot ? parseFloat(stats.avgHotspot.toFixed(2)) : null,
-      bathroom: stats.avgBathroom ? parseFloat(stats.avgBathroom.toFixed(2)) : null,
-      vibe: stats.avgVibe ? parseFloat(stats.avgVibe.toFixed(2)) : null
-    }
+    discardUploads(files.slice(files.length - skipped));
+    removedFiles.forEach(unlinkUpload);
+    res.json({ success: true, reviewId, skippedPhotos: skipped });
   });
-});
 
-// --- GET /locations/:storeNumber/activity (Timeline of reviews with privacy) ---
-router.get("/locations/:storeNumber/activity", (req, res) => {
-  const { storeNumber } = req.params;
-  const { requesterId } = req.query; // User requesting the data
+  const deletePhoto = (req, res) => {
+    const p = db
+      .prepare("SELECT p.*, r.userId FROM photos p JOIN reviews r ON r.id = p.reviewId WHERE p.id = ?")
+      .get(toInt(req.params.photoId));
+    if (!p) return res.status(404).json({ error: "Photo not found." });
+    if (Number(p.userId) !== Number(req.user.id) && !req.user.isAdmin) {
+      return res.status(403).json({ error: "Not allowed." });
+    }
+    db.prepare("DELETE FROM photos WHERE id = ?").run(p.id);
+    unlinkUpload(p.filePath);
+    res.json({ success: true });
+  };
+  router.delete("/photos/:photoId", deletePhoto);
 
-  // Get all reviews for this location
-  const reviews = db.prepare(`
-    SELECT 
-      r.id,
-      r.visitId,
-      r.userId,
-      r.comment,
-      r.ratingOverall,
-      r.ratingClean,
-      r.ratingStaff,
-      r.ratingHotspot,
-      r.ratingBathroom,
-      r.ratingVibe,
-      r.createdAt,
-      u.nickname
-    FROM reviews r
-    JOIN users u ON u.id = r.userId
-    WHERE r.storeNumber = ?
-    ORDER BY r.createdAt DESC
-  `).all(storeNumber);
-
-  // Get friends of the requester
-  const friendIds = requesterId ? db.prepare(`
-    SELECT 
-      CASE 
-        WHEN userId = ? THEN friendId
-        ELSE userId
-      END as friendId
-    FROM friends
-    WHERE (userId = ? OR friendId = ?) AND status = 'accepted'
-  `).all(requesterId, requesterId, requesterId).map(f => f.friendId) : [];
-
-  // Process reviews to apply privacy rules
-  const processedReviews = reviews.map(review => {
-    const isAuthor = requesterId && review.userId == requesterId;
-    const isFriend = friendIds.includes(review.userId);
-    const canSeePrivate = isAuthor || isFriend;
-
-    // Get photos for this review (only if authorized)
-    const photos = canSeePrivate ? db.prepare(`
-      SELECT id, filePath, uploadedAt
-      FROM photos
-      WHERE reviewId = ?
-      ORDER BY uploadedAt ASC
-    `).all(review.id) : [];
-
-    return {
-      id: review.id,
-      visitId: review.visitId,
-      userId: review.userId,
-      nickname: review.nickname,
-      // Ratings are always public
+  router.get("/locations/:storeNumber/stats", (req, res) => {
+    const { storeNumber } = req.params;
+    const s = db
+      .prepare(
+        `SELECT COUNT(*) AS totalReviews, AVG(ratingOverall) AS overall, AVG(ratingClean) AS clean,
+                AVG(ratingStaff) AS staff, AVG(ratingHotspot) AS hotspot, AVG(ratingBathroom) AS bathroom,
+                AVG(ratingVibe) AS vibe
+         FROM reviews WHERE storeNumber = ? AND COALESCE(ratingOverall, ratingClean, ratingStaff,
+               ratingHotspot, ratingBathroom, ratingVibe) IS NOT NULL`
+      )
+      .get(storeNumber);
+    const round = (v) => (v == null ? null : Math.round(v * 100) / 100);
+    res.json({
+      storeNumber,
+      totalReviews: s.totalReviews || 0,
       ratings: {
-        overall: review.ratingOverall,
-        clean: review.ratingClean,
-        staff: review.ratingStaff,
-        hotspot: review.ratingHotspot,
-        bathroom: review.ratingBathroom,
-        vibe: review.ratingVibe
+        overall: round(s.overall),
+        clean: round(s.clean),
+        staff: round(s.staff),
+        hotspot: round(s.hotspot),
+        bathroom: round(s.bathroom),
+        vibe: round(s.vibe),
       },
-      // Comment and photos only visible to author and friends
-      comment: canSeePrivate ? review.comment : null,
-      photos: canSeePrivate ? photos : [],
-      createdAt: review.createdAt,
-      isPrivate: !canSeePrivate
-    };
+    });
   });
 
-  res.json({ storeNumber, reviews: processedReviews });
-});
-
-// --- GET /locations/activity-batch (efficient summary for many stores) ---
-router.get("/locations/activity-batch", (req, res) => {
-  const { storeNumbers, requesterId } = req.query;
-
-  let stores = [];
-  if (storeNumbers) {
-    stores = String(storeNumbers).split(",").map(s => s.trim()).filter(Boolean);
-  }
-
-  if (stores.length === 0) return res.json({});
-
-  // Get friends of the requester
-  const friendIds = requesterId ? db.prepare(`
-    SELECT 
-      CASE 
-        WHEN userId = ? THEN friendId
-        ELSE userId
-      END as friendId
-    FROM friends
-    WHERE (userId = ? OR friendId = ?) AND status = 'accepted'
-  `).all(requesterId, requesterId, requesterId).map(f => f.friendId) : [];
-
-  try {
-    const placeholders = stores.map(() => '?').join(',');
-    const rows = db.prepare(`
-      SELECT storeNumber, userId
-      FROM reviews
-      WHERE storeNumber IN (${placeholders})
-    `).all(...stores);
-
-    const result = {};
-    stores.forEach(s => { result[s] = { reviewedByUser: false, friendReviewed: false }; });
-
-    rows.forEach(r => {
-      const sn = String(r.storeNumber);
-      if (!result[sn]) result[sn] = { reviewedByUser: false, friendReviewed: false };
-      if (requesterId && String(r.userId) === String(requesterId)) {
-        result[sn].reviewedByUser = true;
-      }
-      if (!result[sn].friendReviewed && friendIds.length && friendIds.map(String).includes(String(r.userId))) {
-        result[sn].friendReviewed = true;
-      }
+  // Reviews for a store. Ratings are public; comments and photos only for the author and their friends.
+  router.get("/locations/:storeNumber/activity", (req, res) => {
+    const { storeNumber } = req.params;
+    const me = req.user.id;
+    const friends = new Set(friendIdsOf(me));
+    const rows = db
+      .prepare(
+        `SELECT r.*, u.nickname FROM reviews r JOIN users u ON u.id = r.userId
+         WHERE r.storeNumber = ? ORDER BY r.createdAt DESC`
+      )
+      .all(storeNumber);
+    const reviews = rows.map((r) => {
+      const full = reviewWithPhotos(r);
+      const canSee = Number(r.userId) === Number(me) || friends.has(Number(r.userId)) || req.user.isAdmin;
+      const hasPrivate = !!full.comment || full.photos.length > 0;
+      return {
+        ...full,
+        comment: canSee ? full.comment : null,
+        photos: canSee ? full.photos : [],
+        isPrivate: !canSee && hasPrivate,
+        isMine: Number(r.userId) === Number(me),
+      };
     });
-
-    res.json(result);
-  } catch (err) {
-    console.error('activity-batch error', err);
-    res.status(500).json({});
-  }
-});
-
-// Also support POST with JSON body to avoid huge query strings for many storeNumbers
-router.post("/locations/activity-batch", express.json(), (req, res) => {
-  const { storeNumbers, requesterId } = req.body || {};
-
-  let stores = [];
-  if (Array.isArray(storeNumbers)) {
-    stores = storeNumbers.map(s => String(s).trim()).filter(Boolean);
-  } else if (storeNumbers) {
-    stores = String(storeNumbers).split(",").map(s => s.trim()).filter(Boolean);
-  }
-
-  if (stores.length === 0) return res.json({});
-
-  // Get friends of the requester
-  const friendIds = requesterId ? db.prepare(`
-    SELECT 
-      CASE 
-        WHEN userId = ? THEN friendId
-        ELSE userId
-      END as friendId
-    FROM friends
-    WHERE (userId = ? OR friendId = ?) AND status = 'accepted'
-  `).all(requesterId, requesterId, requesterId).map(f => f.friendId) : [];
-
-  try {
-    const placeholders = stores.map(() => '?').join(',');
-    const rows = db.prepare(`
-      SELECT storeNumber, userId
-      FROM reviews
-      WHERE storeNumber IN (${placeholders})
-    `).all(...stores);
-
-    const result = {};
-    stores.forEach(s => { result[s] = { reviewedByUser: false, friendReviewed: false }; });
-
-    rows.forEach(r => {
-      const sn = String(r.storeNumber);
-      if (!result[sn]) result[sn] = { reviewedByUser: false, friendReviewed: false };
-      if (requesterId && String(r.userId) === String(requesterId)) {
-        result[sn].reviewedByUser = true;
-      }
-      if (!result[sn].friendReviewed && friendIds.length && friendIds.map(String).includes(String(r.userId))) {
-        result[sn].friendReviewed = true;
-      }
-    });
-
-    res.json(result);
-  } catch (err) {
-    console.error('activity-batch (POST) error', err);
-    res.status(500).json({});
-  }
-});
-
-// --- GET /admin/settings (Get app settings) ---
-router.get("/admin/settings", requireAdmin, (req, res) => {
-  const settings = db.prepare("SELECT key, value FROM app_settings").all();
-  const settingsObj = {};
-  settings.forEach(s => {
-    settingsObj[s.key] = s.value;
+    res.json({ storeNumber, reviews });
   });
-  res.json(settingsObj);
-});
 
-// --- PUT /admin/settings (Update app settings) ---
-router.put("/admin/settings", express.json(), requireAdmin, (req, res) => {
-  const { key, value } = req.body;
+  router.post("/locations/activity-batch", (req, res) => {
+    const raw = req.body?.storeNumbers;
+    // Only real store numbers are accepted, so user input never becomes an arbitrary object key.
+    const stores = [
+      ...new Set(
+        (Array.isArray(raw) ? raw : String(raw || "").split(","))
+          .map((s) => String(s).trim())
+          .filter((s) => storeNumbers.has(s))
+      ),
+    ].slice(0, 2000);
+    if (!stores.length) return res.json({});
+    const me = String(req.user.id);
+    const friends = new Set(friendIdsOf(req.user.id).map(String));
+    const result = new Map(stores.map((s) => [s, { reviewedByUser: false, friendReviewed: false }]));
+    const ph = stores.map(() => "?").join(",");
+    db.prepare(`SELECT storeNumber, userId FROM reviews WHERE storeNumber IN (${ph})`)
+      .all(...stores)
+      .forEach((r) => {
+        const entry = result.get(String(r.storeNumber));
+        if (!entry) return;
+        if (String(r.userId) === me) entry.reviewedByUser = true;
+        if (friends.has(String(r.userId))) entry.friendReviewed = true;
+      });
+    res.json(Object.fromEntries(result));
+  });
 
-  if (!key || value === undefined) {
-    return res.status(400).json({ error: "Both key and value are required." });
-  }
+  // Photos are only served to the author, their friends, and admins.
+  router.get("/uploads/:filename", (req, res) => {
+    const name = String(req.params.filename);
+    if (!SAFE_FILENAME.test(name)) return res.status(400).json({ error: "Bad file name." });
+    const photo = db
+      .prepare("SELECT p.filePath, r.userId FROM photos p JOIN reviews r ON r.id = p.reviewId WHERE p.filePath = ?")
+      .get(name);
+    if (!photo) return res.status(404).json({ error: "File not found." });
+    if (!canView(req.user, photo.userId)) return res.status(403).json({ error: "Not allowed." });
+    // Serve the name stored in the database, confined to the upload folder.
+    const stored = path.basename(photo.filePath);
+    res.set("Cache-Control", "private, max-age=86400");
+    res.sendFile(stored, { root: config.UPLOAD_DIR, dotfiles: "deny" }, (err) => {
+      if (err && !res.headersSent) res.status(404).json({ error: "File not found." });
+    });
+  });
 
-  const validKeys = ['max_photos', 'allow_photos'];
-  if (!validKeys.includes(key)) {
-    return res.status(400).json({ error: "Invalid setting key." });
-  }
+  // ----------------------------------------------------------------- admin
 
-  const existing = db.prepare("SELECT id FROM app_settings WHERE key = ?").get(key);
-  
-  if (existing) {
-    db.prepare("UPDATE app_settings SET value = ? WHERE key = ?").run(String(value), key);
-  } else {
-    db.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?)").run(key, String(value));
-  }
+  router.get("/admin/users", requireAdmin, (req, res) => {
+    res.json(
+      db
+        .prepare(
+          `SELECT u.id, u.username, u.nickname, u.isAdmin,
+                  (SELECT COUNT(*) FROM visits v WHERE v.userId = CAST(u.id AS TEXT)) AS totalVisits,
+                  (SELECT COUNT(*) FROM reviews r WHERE r.userId = u.id) AS reviews
+           FROM users u ORDER BY u.id`
+        )
+        .all()
+        .map((u) => ({ ...u, isAdmin: u.isAdmin === 1 }))
+    );
+  });
 
-  res.json({ success: true });
-});
+  router.put("/admin/users/:id", requireAdmin, async (req, res) => {
+    const id = toInt(req.params.id);
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+    if (!user) return res.status(404).json({ error: "User not found." });
+    const { username, nickname, password, isAdmin } = req.body || {};
 
-// --- DELETE /admin/photos/:photoId (Remove inappropriate content) ---
-router.delete("/admin/photos/:photoId", requireAdmin, (req, res) => {
-  const { photoId } = req.params;
+    if (username !== undefined && username !== user.username) {
+      if (!validUsername(username)) return res.status(400).json({ error: "Invalid username." });
+      const taken = db.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?").get(username, id);
+      if (taken) return res.status(400).json({ error: "That username is taken." });
+      db.prepare("UPDATE users SET username = ? WHERE id = ?").run(username, id);
+    }
+    if (nickname !== undefined) {
+      const n = cleanNickname(nickname);
+      if (!n) return res.status(400).json({ error: "Nickname can't be empty." });
+      db.prepare("UPDATE users SET nickname = ? WHERE id = ?").run(n, id);
+    }
+    if (password) {
+      if (!validPassword(password)) return res.status(400).json({ error: "Password must be at least 6 characters." });
+      db.prepare("UPDATE users SET password = ?, sessionVersion = COALESCE(sessionVersion, 0) + 1 WHERE id = ?").run(await bcrypt.hash(password, 10), id);
+    }
+    if (isAdmin !== undefined) {
+      if (id === req.user.id && !isAdmin) return res.status(400).json({ error: "You can't demote yourself." });
+      db.prepare("UPDATE users SET isAdmin = ? WHERE id = ?").run(isAdmin ? 1 : 0, id);
+    }
+    res.json({ success: true });
+  });
 
-  const photo = db.prepare("SELECT filePath FROM photos WHERE id = ?").get(photoId);
-  
-  if (!photo) {
-    return res.status(404).json({ error: "Photo not found." });
-  }
+  router.delete("/admin/users/:id", requireAdmin, (req, res) => {
+    const id = toInt(req.params.id);
+    if (id === req.user.id) return res.status(400).json({ error: "You can't delete your own account here." });
+    if (!db.prepare("SELECT id FROM users WHERE id = ?").get(id)) return res.status(404).json({ error: "User not found." });
+    const files = db.transaction(() => {
+      const out = [];
+      db.prepare("SELECT id FROM visits WHERE userId = ?")
+        .all(String(id))
+        .forEach((v) => out.push(...deleteVisitRows(v.id)));
+      // Reviews whose visit was already gone
+      db.prepare("SELECT id FROM reviews WHERE userId = ?")
+        .all(id)
+        .forEach((r) => {
+          db.prepare("SELECT filePath FROM photos WHERE reviewId = ?").all(r.id).forEach((p) => out.push(p.filePath));
+          db.prepare("DELETE FROM photos WHERE reviewId = ?").run(r.id);
+        });
+      db.prepare("DELETE FROM reviews WHERE userId = ?").run(id);
+      db.prepare("DELETE FROM friends WHERE userId = ? OR friendId = ?").run(id, id);
+      db.prepare("DELETE FROM user_locations WHERE userId = ?").run(String(id));
+      db.prepare("DELETE FROM users WHERE id = ?").run(id);
+      return out;
+    })();
+    files.forEach(unlinkUpload);
+    res.json({ success: true });
+  });
 
-  // Delete file from disk
-  const filePath = path.join(uploadDir, photo.filePath);
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-  }
+  router.get("/admin/settings", requireAdmin, (req, res) => res.json(getSettings()));
 
-  // Delete from database
-  db.prepare("DELETE FROM photos WHERE id = ?").run(photoId);
+  router.put("/admin/settings", requireAdmin, (req, res) => {
+    const { key, value } = req.body || {};
+    if (key === "allow_photos" && (value === "0" || value === "1" || typeof value === "boolean")) {
+      db.prepare("INSERT INTO app_settings (key, value) VALUES ('allow_photos', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(value === true || value === "1" ? "1" : "0");
+      return res.json({ success: true });
+    }
+    if (key === "max_photos") {
+      const n = toInt(value);
+      if (!n || n < 1 || n > 10) return res.status(400).json({ error: "max_photos must be 1-10." });
+      db.prepare("INSERT INTO app_settings (key, value) VALUES ('max_photos', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(String(n));
+      return res.json({ success: true });
+    }
+    res.status(400).json({ error: "Invalid setting." });
+  });
 
-  res.json({ success: true });
-});
+  router.delete("/admin/photos/:photoId", requireAdmin, deletePhoto);
 
-// --- GET /uploads/:filename (Serve uploaded images) ---
-router.get("/uploads/:filename", (req, res) => {
-  const { filename } = req.params;
-  const filePath = path.join(uploadDir, filename);
-  
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: "File not found." });
-  }
-  
-  res.sendFile(filePath);
-});
+  return router;
+}
 
-module.exports = router;
-
-// Error handler to ensure JSON responses for unexpected errors (including multer errors)
-router.use((err, req, res, next) => {
-  console.error('Unhandled error in routes:', err && err.stack ? err.stack : err);
-  if (res.headersSent) return next(err);
-  res.status(500).json({ error: err && err.message ? err.message : 'Internal server error' });
-});
+module.exports = { createRouter };

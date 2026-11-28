@@ -1,21 +1,15 @@
-# Security Policy
+# Security
 
-## Supported Versions
+Only the latest code on `main` is supported.
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+## Reporting a problem
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+Please report security issues privately through GitHub's **Report a vulnerability** button on this repository's Security tab rather than opening a public issue. You should hear back within a week.
 
-## Reporting a Vulnerability
+## How the app protects data
 
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+- Logins use bcrypt password hashes and a signed, httpOnly, SameSite cookie. Changing a password signs out every other session.
+- The API decides who you are from the session only, and checks ownership or friendship on every request for visits, reviews and photos.
+- Review comments and photos are visible only to the author, their friends and admins.
+- Location is opt-in and stays in the browser; it is never sent to the server.
+- The API container isn't exposed directly; only nginx is.

@@ -1,18 +1,37 @@
-version: "3.9"
+# KwikTrip Tracker
+#
+# Optional settings (put them in a .env file next to this file, or in the
+# Portainer / Dockge stack's environment):
+#   KT_DATA_DIR     Where the database, photos and backups live on the host.
+#                   Default ./backend/data (the folder the live stack already uses).
+#   KT_PORT         Port the site is served on. Default 5173.
+#   MAP_TILE_URL    Map tile URL template, e.g. a Jawg/Mapbox URL with your token.
+#                   Default: standard OpenStreetMap tiles (no key needed).
+#   MAP_ATTRIBUTION Attribution HTML for the tile provider.
+#   SESSION_SECRET  Optional. If unset, one is generated and saved in KT_DATA_DIR.
 
 services:
   backend:
     build: ./backend
-    ports:
-      - "3001:3001"
+    environment:
+      - SESSION_SECRET=${SESSION_SECRET:-}
     volumes:
-      - ./backend/data:/app/data
+      - ${KT_DATA_DIR:-./backend/data}:/app/data
     restart: unless-stopped
+    # The API is only reachable through the frontend's nginx (/api).
+    # Uncomment to expose it directly for debugging:
+    # ports:
+    #   - "3001:3001"
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_MAP_TILE_URL: ${MAP_TILE_URL:-}
+        VITE_MAP_ATTRIBUTION: ${MAP_ATTRIBUTION:-}
     ports:
-      - "5173:80"
+      - "${KT_PORT:-5173}:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped

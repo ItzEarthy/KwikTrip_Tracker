@@ -1,23 +1,19 @@
-# Stage 1: Build with Vite
-FROM node:18 as builder
+# Stage 1: build with Vite
+FROM node:22-bookworm-slim AS builder
 WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
-RUN npm install
-RUN npm install prop-types
-RUN npm install react-icons
+ARG VITE_MAP_TILE_URL=""
+ARG VITE_MAP_ATTRIBUTION=""
+ENV VITE_MAP_TILE_URL=$VITE_MAP_TILE_URL \
+    VITE_MAP_ATTRIBUTION=$VITE_MAP_ATTRIBUTION
 RUN npm run build
-RUN npm install react-router-dom
 
-# Stage 2: Serve with nginx
+# Stage 2: serve with nginx
 FROM nginx:alpine
-
-# Copy frontend files to nginx
-COPY --from=builder /app/dist /usr/share/nginx/html
-
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-
-# ✅ Fix permissions (root already owns these)
-RUN chmod -R 755 /usr/share/nginx/html
-
+COPY --from=builder /app/dist /usr/share/nginx/html
 EXPOSE 80
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1/ >/dev/null || exit 1
 CMD ["nginx", "-g", "daemon off;"]

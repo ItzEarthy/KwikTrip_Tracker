@@ -1,122 +1,64 @@
 import { useEffect, useState } from "react";
-import logo from "/kttlogo.png";
-const API_BASE = `${window.location.origin}/api`;
+import { useNavigate } from "react-router-dom";
+import { api } from "../api";
+import { useApp } from "../contexts/AppContext";
 
-export default function Landing({
-  user,
-  onEnterMap,
-  onEnterFriends,
-  onEnterFriendManagement,
-  onEnterProfile,
-  onEnterAdmin,
-  onOpenHistory,
-}) {
-  const [stats, setStats] = useState({ total: 0, visited: 0, percent: 0 });
-  const [incomingRequests, setIncomingRequests] = useState(0);
+export default function Landing() {
+  const { user, logout, openHistory } = useApp();
+  const navigate = useNavigate();
+  const [stats, setStats] = useState(null);
+  const [incoming, setIncoming] = useState(0);
 
   useEffect(() => {
-    const fetchStats = async () => {
-      try {
-        const resp = await fetch(`${API_BASE}/stats/${user.id}`);
-        const data = await resp.json();
-        // Expecting { total, visited, percent } from server
-        setStats({
-          total: data.total || 0,
-          visited: data.visited || 0,
-          percent: data.percent || 0,
-        });
-        // fetch incoming friend requests count
-        try {
-          const r = await fetch(`${API_BASE}/friend-requests/${user.id}`);
-          const arr = await r.json();
-          setIncomingRequests(Array.isArray(arr) ? arr.length : 0);
-        } catch (e) {
-          // ignore
-        }
-      } catch (err) {
-        console.error('Failed to load stats', err);
-      }
-    };
+    api(`/stats/${user.id}`).then(setStats).catch(() => {});
+    api("/friend-requests")
+      .then((r) => setIncoming(r.length))
+      .catch(() => {});
+  }, [user.id]);
 
-    fetchStats();
-  }, [user]);
+  const items = [
+    { label: "🗺️  Go to Map", onClick: () => navigate("/map"), primary: true },
+    { label: "📋  Visit History", onClick: openHistory },
+    { label: "👥  Friends Dashboard", onClick: () => navigate("/friends") },
+    { label: "🤝  Manage Friends", onClick: () => navigate("/friend-management"), badge: incoming },
+    { label: "⚙️  Profile & Settings", onClick: () => navigate("/profile") },
+  ];
+  if (user.isAdmin) items.push({ label: "🛠️  Admin Portal", onClick: () => navigate("/admin") });
 
   return (
-    <div
-      className="min-h-screen flex flex-col justify-center items-center px-4"
-      style={{ background: "var(--brand-bg)" }}
-    >
-      {/* Add the logo */}
-      <img
-        src={logo}
-        alt="KwikTrip Tracker Logo"
-        className="mb-4 w-24 h-24"
-      />
-
+    <div className="min-h-full flex flex-col items-center justify-center px-4 py-10">
+      <img src="/kttlogo.png" alt="KwikTrip Tracker" className="mb-4 w-24 h-24" />
       <div className="card w-full max-w-md text-center">
-        <h1
-          className="mb-2"
-          style={{
-            color: "var(--brand-primary)",
-            fontSize: "2rem",
-            fontWeight: "bold",
-          }}
-        >
-          Welcome, {user.nickname} 👋
-        </h1>
+        <h1 className="text-2xl font-bold text-brand mb-1">Welcome, {user.nickname} 👋</h1>
+        {stats ? (
+          <>
+            <p className="text-sm text-zinc-600">
+              You've visited <strong>{stats.visited}</strong> of <strong>{stats.total}</strong> stores
+              {stats.totalVisits > stats.visited && <> ({stats.totalVisits} check-ins total)</>}
+            </p>
+            <div className="mt-3 h-3 rounded-full bg-zinc-200 overflow-hidden">
+              <div className="h-full bg-brand transition-all duration-700" style={{ width: `${Math.min(100, stats.percent)}%` }} />
+            </div>
+            <p className="text-xs text-zinc-500 mt-1">{stats.percent}% complete</p>
+          </>
+        ) : (
+          <p className="text-sm text-zinc-400">Loading your progress…</p>
+        )}
 
-        <p className="text-sm mb-4">
-          You’ve visited <strong>{stats.visited}</strong> of{" "}
-          <strong>{stats.total}</strong> Kwik Trip stores (
-          <strong>{stats.percent}%</strong>)
-        </p>
-
-        <div className="flex flex-col gap-3 mt-4">
-          <button className="btn" onClick={onEnterMap}>
-            🗺️ Go to Map
-          </button>
-          <button className="btn" onClick={onOpenHistory}>📋 Visit History</button>
-          <button className="btn" onClick={onEnterFriends}>
-            👥 Friends Dashboard
-          </button>
-          <button className="btn" onClick={onEnterFriendManagement} style={{ position: 'relative' }}>
-            🤝 Manage Friends
-            {incomingRequests > 0 && (
-              <span style={{
-                position: 'absolute',
-                right: 10,
-                top: 8,
-                width: 10,
-                height: 10,
-                borderRadius: '50%',
-                background: 'var(--brand-danger)'
-              }} />
-            )}
-          </button>
-          <button className="btn" onClick={onEnterProfile}>
-            ⚙️ Profile Settings
-          </button>
-
-          {user.isAdmin && (
-            <button className="btn" onClick={onEnterAdmin}>
-              🛠️ Admin Portal
+        <div className="flex flex-col gap-2.5 mt-5">
+          {items.map((it) => (
+            <button key={it.label} className={`btn relative ${it.primary ? "" : "btn-secondary"}`} onClick={it.onClick}>
+              {it.label}
+              {it.badge > 0 && (
+                <span className="absolute right-3 top-1/2 -translate-y-1/2 bg-brand text-white text-xs rounded-full min-w-5 h-5 px-1.5 flex items-center justify-center">
+                  {it.badge}
+                </span>
+              )}
             </button>
-          )}
+          ))}
         </div>
 
-        <button
-          className="btn mt-4"
-          style={{
-            fontSize: "0.85em",
-            color: "var(--brand-danger)",
-            background: "transparent",
-            textDecoration: "underline",
-          }}
-          onClick={() => {
-            localStorage.clear();
-            window.location.reload();
-          }}
-        >
+        <button className="btn btn-ghost btn-sm mt-4" onClick={logout}>
           Log out
         </button>
       </div>

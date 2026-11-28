@@ -1,310 +1,174 @@
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { api, photoUrl } from "../api";
 
-const API_BASE = `${window.location.origin}/api`;
+export const RATING_CATEGORIES = [
+  ["overall", "⭐ Overall"],
+  ["clean", "🧼 Cleanliness"],
+  ["staff", "👥 Staff"],
+  ["hotspot", "☕ Hot Spot"],
+  ["bathroom", "🚻 Bathroom"],
+  ["vibe", "✨ Vibe"],
+];
 
-const StarRating = ({ label, value, onChange, disabled = false }) => {
+function StarRating({ label, value, onChange, disabled }) {
   const [hover, setHover] = useState(0);
-
   return (
-    <div className="mb-3">
-      <label className="block text-sm font-medium mb-1">{label}</label>
-      <div className="flex gap-1">
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-sm font-medium">{label}</span>
+      <div className="flex items-center" onMouseLeave={() => setHover(0)}>
         {[1, 2, 3, 4, 5].map((star) => (
           <button
             key={star}
             type="button"
             disabled={disabled}
-            onClick={() => onChange(star)}
-            onMouseEnter={() => !disabled && setHover(star)}
-            onMouseLeave={() => !disabled && setHover(0)}
-            className={`text-2xl transition-colors ${
-              disabled ? 'cursor-default' : 'cursor-pointer'
-            }`}
-            style={{
-              color: star <= (hover || value) ? '#facc15' : '#d1d5db',
-              filter: star <= (hover || value) ? 'drop-shadow(0 0 2px rgba(250,204,21,0.5))' : 'none'
-            }}
+            onClick={() => onChange(value === star ? 0 : star)}
+            onMouseEnter={() => setHover(star)}
+            className="text-2xl px-0.5 leading-none"
+            style={{ color: star <= (hover || value) ? "#facc15" : "#d4d4d8" }}
+            aria-label={`${label} ${star} star${star > 1 ? "s" : ""}`}
           >
             ★
           </button>
         ))}
-        {value > 0 && (
-          <span className="ml-2 text-sm text-gray-600 self-center">
-            {value}/5
-          </span>
-        )}
       </div>
     </div>
   );
-};
+}
 
-export default function ReviewForm({ visitId, storeNumber, onSuccess, onCancel, existingReview }) {
-  const [ratings, setRatings] = useState({
-    overall: 0,
-    clean: 0,
-    staff: 0,
-    hotspot: 0,
-    bathroom: 0,
-    vibe: 0
-  });
-  const [comment, setComment] = useState("");
-  const [photos, setPhotos] = useState([]);
-  const [photoPreviewURLs, setPhotoPreviewURLs] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [appSettings, setAppSettings] = useState({ max_photos: 3, allow_photos: true });
+export default function ReviewForm({ visitId, existingReview, onSuccess, onCancel, skipLabel = "Cancel" }) {
+  const [ratings, setRatings] = useState(() =>
+    Object.fromEntries(RATING_CATEGORIES.map(([k]) => [k, existingReview?.ratings?.[k] || 0]))
+  );
+  const [comment, setComment] = useState(existingReview?.comment || "");
+  const [keptPhotos, setKeptPhotos] = useState(existingReview?.photos || []);
+  const [removedIds, setRemovedIds] = useState([]);
+  const [newFiles, setNewFiles] = useState([]);
+  const [settings, setSettings] = useState({ max_photos: 3, allow_photos: true });
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    // Fetch app settings
-    fetch(`${API_BASE}/admin/settings?userId=${localStorage.getItem("userId")}`)
-      .then(res => res.ok ? res.json() : { max_photos: '3', allow_photos: '1' })
-      .then(settings => {
-        setAppSettings({
-          max_photos: parseInt(settings.max_photos || '3'),
-          allow_photos: settings.allow_photos === '1'
-        });
-      })
-      .catch(() => {
-        setAppSettings({ max_photos: 3, allow_photos: true });
-      });
+    api("/settings").then(setSettings).catch(() => {});
   }, []);
 
-  // Prefill when editing
-  useEffect(() => {
-    if (existingReview) {
-      const r = existingReview;
-      setRatings({
-        overall: r.ratings?.overall || 0,
-        clean: r.ratings?.clean || 0,
-        staff: r.ratings?.staff || 0,
-        hotspot: r.ratings?.hotspot || 0,
-        bathroom: r.ratings?.bathroom || 0,
-        vibe: r.ratings?.vibe || 0,
-      });
-      setComment(r.comment || "");
+  const previews = useMemo(() => newFiles.map((f) => URL.createObjectURL(f)), [newFiles]);
+  useEffect(() => () => previews.forEach(URL.revokeObjectURL), [previews]);
 
-      // Prefill existing photos as preview URLs (won't be removable server-side yet)
-      if (r.photos && r.photos.length > 0) {
-        setPhotoPreviewURLs(r.photos.map(p => `${API_BASE}/uploads/${p.filePath}`));
-      }
-    }
-  }, [existingReview]);
+  const slotsLeft = settings.max_photos - keptPhotos.length - newFiles.length;
 
-  const handleRatingChange = (category, value) => {
-    setRatings(prev => ({ ...prev, [category]: value }));
+  const addFiles = (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length > slotsLeft) setError(`You can add up to ${settings.max_photos} photos per review.`);
+    else setError("");
+    setNewFiles((prev) => [...prev, ...files.slice(0, Math.max(0, slotsLeft))]);
   };
 
-  const handlePhotoChange = (e) => {
-    const files = Array.from(e.target.files);
-    const maxPhotos = appSettings.max_photos;
-
-    if (files.length + photos.length > maxPhotos) {
-      setError(`Maximum ${maxPhotos} photos allowed`);
-      return;
-    }
-
-    setError("");
-    setPhotos(prev => [...prev, ...files]);
-
-    // Create preview URLs
-    files.forEach(file => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setPhotoPreviewURLs(prev => [...prev, reader.result]);
-      };
-      reader.readAsDataURL(file);
-    });
+  const removeExisting = (photo) => {
+    setKeptPhotos((p) => p.filter((x) => x.id !== photo.id));
+    setRemovedIds((ids) => [...ids, photo.id]);
   };
 
-  const removePhoto = (index) => {
-    setPhotos(prev => prev.filter((_, i) => i !== index));
-    setPhotoPreviewURLs(prev => prev.filter((_, i) => i !== index));
-    setError("");
-  };
+  const canSubmit =
+    Object.values(ratings).some((r) => r > 0) || comment.trim() || newFiles.length > 0 || removedIds.length > 0 || existingReview;
 
-  const handleSubmit = async (e) => {
+  const submit = async (e) => {
     e.preventDefault();
-    setLoading(true);
+    setSaving(true);
     setError("");
-
+    const fd = new FormData();
+    fd.append("comment", comment);
+    for (const [k] of RATING_CATEGORIES) {
+      fd.append(`rating${k[0].toUpperCase()}${k.slice(1)}`, ratings[k] > 0 ? String(ratings[k]) : "");
+    }
+    if (removedIds.length) fd.append("removePhotoIds", removedIds.join(","));
+    newFiles.forEach((f) => fd.append("photos", f));
     try {
-      const userId = localStorage.getItem("userId");
-      const formData = new FormData();
-      
-      formData.append("userId", userId);
-      formData.append("storeNumber", storeNumber);
-      formData.append("comment", comment);
-      
-      Object.entries(ratings).forEach(([key, value]) => {
-        if (value > 0) {
-          formData.append(`rating${key.charAt(0).toUpperCase() + key.slice(1)}`, value);
-        }
-      });
-
-      photos.forEach(photo => {
-        formData.append("photos", photo);
-      });
-
-      const response = await fetch(`${API_BASE}/visits/${visitId}/review`, {
-        method: "POST",
-        body: formData
-      });
-
-      // Try to parse JSON from a clone, fallback to text from the original if parsing fails
-      let parsed;
-      try {
-        parsed = await response.clone().json();
-      } catch (e) {
-        try {
-          parsed = await response.text();
-        } catch (e2) {
-          parsed = null;
-        }
-      }
-
-      if (!response.ok) {
-        // parsed may be a string (HTML/text) or an object
-        const msg = typeof parsed === 'string' ? parsed : (parsed && parsed.error) ? parsed.error : 'Failed to submit review';
-        throw new Error(msg.replace(/\n|<[^>]*>/g, ' ').trim());
-      }
-
-      const result = parsed;
-      setLoading(false);
-      if (onSuccess) {
-        onSuccess(result);
-      }
+      const result = await api(`/visits/${visitId}/review`, { method: "POST", form: fd });
+      onSuccess?.(result);
     } catch (err) {
       setError(err.message);
-      setLoading(false);
+      setSaving(false);
     }
   };
 
-  const hasAnyRating = Object.values(ratings).some(r => r > 0);
-  const canSubmit = hasAnyRating || comment.trim() || photos.length > 0;
-
   return (
-    <div className="review-form bg-white rounded-lg p-4 max-w-lg">
-      <h3 className="text-lg font-bold mb-4">Add Review</h3>
-      
-      <form onSubmit={handleSubmit}>
-        <div className="space-y-2">
-          <StarRating 
-            label="⭐ Overall" 
-            value={ratings.overall} 
-            onChange={(v) => handleRatingChange('overall', v)}
-            disabled={loading}
+    <form onSubmit={submit} className="flex flex-col gap-4">
+      <div className="flex flex-col gap-1.5">
+        {RATING_CATEGORIES.map(([key, label]) => (
+          <StarRating
+            key={key}
+            label={label}
+            value={ratings[key]}
+            disabled={saving}
+            onChange={(v) => setRatings((r) => ({ ...r, [key]: v }))}
           />
-          <StarRating 
-            label="🧼 Cleanliness" 
-            value={ratings.clean} 
-            onChange={(v) => handleRatingChange('clean', v)}
-            disabled={loading}
-          />
-          <StarRating 
-            label="👥 Staff" 
-            value={ratings.staff} 
-            onChange={(v) => handleRatingChange('staff', v)}
-            disabled={loading}
-          />
-          <StarRating 
-            label="☕ Hotspot" 
-            value={ratings.hotspot} 
-            onChange={(v) => handleRatingChange('hotspot', v)}
-            disabled={loading}
-          />
-          <StarRating 
-            label="🚻 Bathroom" 
-            value={ratings.bathroom} 
-            onChange={(v) => handleRatingChange('bathroom', v)}
-            disabled={loading}
-          />
-          <StarRating 
-            label="✨ Vibe" 
-            value={ratings.vibe} 
-            onChange={(v) => handleRatingChange('vibe', v)}
-            disabled={loading}
-          />
-        </div>
+        ))}
+        <p className="text-xs text-zinc-500">Ratings are public. Tap a star again to clear it.</p>
+      </div>
 
-        <div className="mt-4">
-          <label className="block text-sm font-medium mb-1">💬 Comment (Friends Only)</label>
-          <textarea
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            disabled={loading}
-            placeholder="Share your thoughts with friends..."
-            className="w-full px-3 py-2 border rounded-lg resize-none focus:outline-none focus:ring-2 focus:ring-blue-500"
-            rows="3"
-          />
-        </div>
+      <label className="text-sm font-medium">
+        💬 Comment <span className="text-zinc-400 font-normal">(friends only)</span>
+        <textarea
+          value={comment}
+          onChange={(e) => setComment(e.target.value)}
+          disabled={saving}
+          maxLength={2000}
+          rows={3}
+          placeholder="How was it?"
+          className="w-full mt-1 resize-none"
+        />
+      </label>
 
-        {appSettings.allow_photos && (
-          <div className="mt-4">
-            <label className="block text-sm font-medium mb-1">
-              📷 Photos (Friends Only) — Max {appSettings.max_photos}
-            </label>
-            
-            {photoPreviewURLs.length > 0 && (
-              <div className="flex gap-2 mb-2 flex-wrap">
-                {photoPreviewURLs.map((url, index) => (
-                  <div key={index} className="relative">
-                    <img
-                      src={url}
-                      alt={`Preview ${index + 1}`}
-                      className="w-20 h-20 object-cover rounded border"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => removePhoto(index)}
-                      disabled={loading}
-                      className="absolute -top-2 -right-2 bg-red-500 text-white rounded-full w-6 h-6 flex items-center justify-center text-xs font-bold hover:bg-red-600"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            
-            {photos.length < appSettings.max_photos && (
-              <input
-                type="file"
-                accept="image/*"
-                multiple
-                onChange={handlePhotoChange}
-                disabled={loading}
-                className="w-full text-sm"
-              />
+      {settings.allow_photos && (
+        <div>
+          <div className="text-sm font-medium mb-1">
+            📷 Photos <span className="text-zinc-400 font-normal">(friends only, up to {settings.max_photos})</span>
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            {keptPhotos.map((p) => (
+              <Thumb key={`e${p.id}`} src={photoUrl(p.filePath)} onRemove={() => removeExisting(p)} disabled={saving} />
+            ))}
+            {previews.map((src, i) => (
+              <Thumb key={src} src={src} onRemove={() => setNewFiles((f) => f.filter((_, j) => j !== i))} disabled={saving} />
+            ))}
+            {slotsLeft > 0 && (
+              <label className="w-20 h-20 rounded-lg border-2 border-dashed border-zinc-300 flex items-center justify-center text-3xl text-zinc-400 cursor-pointer hover:bg-zinc-50">
+                +
+                <input type="file" accept="image/*" multiple onChange={addFiles} disabled={saving} className="hidden" />
+              </label>
             )}
           </div>
-        )}
-
-        {error && (
-          <div className="mt-3 p-2 bg-red-100 text-red-700 rounded text-sm">
-            {error}
-          </div>
-        )}
-
-        <div className="mt-4 flex gap-2">
-          <button
-            type="submit"
-            disabled={!canSubmit || loading}
-            className="flex-1 bg-blue-600 text-white px-4 py-2 rounded-lg font-medium hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed"
-          >
-            {loading ? "Submitting..." : "Submit Review"}
-          </button>
-          {onCancel && (
-            <button
-              type="button"
-              onClick={onCancel}
-              disabled={loading}
-              className="px-4 py-2 border rounded-lg hover:bg-gray-100"
-            >
-              Cancel
-            </button>
-          )}
         </div>
-      </form>
+      )}
+
+      {error && <div className="p-2 bg-red-50 text-red-700 rounded text-sm">{error}</div>}
+
+      <div className="flex gap-2">
+        <button type="submit" className="btn btn-blue flex-1" disabled={!canSubmit || saving}>
+          {saving ? "Saving…" : existingReview ? "Save changes" : "Save review"}
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={saving}>
+          {skipLabel}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Thumb({ src, onRemove, disabled }) {
+  return (
+    <div className="relative">
+      <div role="img" aria-label="Photo" className="w-20 h-20 rounded-lg border border-zinc-200 bg-cover bg-center" style={{ backgroundImage: `url("${src}")` }} />
+      <button
+        type="button"
+        onClick={onRemove}
+        disabled={disabled}
+        aria-label="Remove photo"
+        className="absolute -top-2 -right-2 bg-red-600 text-white rounded-full w-6 h-6 text-sm font-bold leading-none"
+      >
+        ×
+      </button>
     </div>
   );
 }

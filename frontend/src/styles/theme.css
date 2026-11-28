@@ -1,118 +1,170 @@
-/* KwikTrip Tracker Red, White, Black Theme */
+@import "tailwindcss";
+
+/* KwikTrip Tracker: red, white, black */
+@theme {
+  --color-brand: #d62828;
+  --color-brand-dark: #9d0208;
+  --color-brand-success: #2f9e77;
+}
+
 :root {
-  --brand-primary: #d62828;      /* Bold red */
-  --brand-secondary: #9d0208;    /* Deep red */
-  --brand-accent: #000000;       /* Black */
-  --brand-bg: #ffffff;           /* White background */
-  --brand-surface: #f5f5f5;      /* Light surface for cards */
-  --brand-success: #43aa8b;      /* Optional: success green */
-  --brand-danger: #d62828;       /* Red for danger */
-  --brand-gray: #cccccc;         /* Neutral gray */
-  --brand-font: 'Segoe UI', 'Roboto', Arial, sans-serif;
+  --brand-primary: #d62828;
+  --brand-secondary: #9d0208;
+  --brand-accent: #111111;
+  --brand-bg: #f7f7f8;
+  --brand-surface: #ffffff;
+  --brand-success: #2f9e77;
+  --brand-danger: #d62828;
+  --brand-gray: #d4d4d8;
+  --brand-font: "Segoe UI", Roboto, system-ui, Arial, sans-serif;
 }
 
-.app-header {
-  background: var(--brand-primary);
-  color: white;
-  padding: 0.75rem 1.2rem;
-  font-size: 1.2rem;
-  font-weight: bold;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+/* Element defaults live in the base layer so Tailwind utilities can override them. */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--brand-bg);
+    color: var(--brand-accent);
+    font-family: var(--brand-font);
+    -webkit-font-smoothing: antialiased;
+  }
+  input,
+  select,
+  textarea {
+    border: 1.5px solid var(--brand-gray);
+    border-radius: 0.5rem;
+    padding: 0.5em 0.8em;
+    background: #fff;
+    color: var(--brand-accent);
+  }
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: 2px solid color-mix(in srgb, var(--brand-primary) 40%, transparent);
+    outline-offset: 1px;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
 }
 
-body {
-  background: var(--brand-bg);
-  color: var(--brand-accent);
-  font-family: var(--brand-font);
-}
-
-.app-header {
-  background: var(--brand-primary);
-  color: #fff;
-  padding: 1rem 2rem;
-  font-size: 2rem;
-  font-weight: bold;
-  letter-spacing: 2px;
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-}
-
-.brand-badge {
-  background: var(--brand-accent);
-  color: #fff;
-  border-radius: 8px;
-  padding: 0.2em 0.7em;
-  font-size: 1.1em;
-  font-weight: 600;
-  margin-left: 0.5em;
-}
-
-.card {
-  background: var(--brand-surface);
-  border-radius: 1rem;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.07);
-  padding: 1.5rem;
-  margin: 1rem 0;
-}
-
-button, .btn {
-  background: var(--brand-primary);
-  color: #fff;
-  border: none;
-  border-radius: 8px;
-  padding: 0.5em 1.2em;
-  font-weight: 600;
-  font-size: 1em;
-  transition: background 0.2s;
-}
-button:hover, .btn:hover {
-  background: var(--brand-secondary);
-}
-
-input, select {
-  border: 1.5px solid var(--brand-gray);
-  border-radius: 6px;
-  padding: 0.4em 0.8em;
-  font-size: 1em;
-  background: #fff;
-  color: var(--brand-accent);
-}
-
-.progress-bar {
-  background: var(--brand-gray);
-  border-radius: 8px;
-  overflow: hidden;
-  height: 1.1rem;
-  margin-top: 0.2rem;
-}
-.progress-bar-inner {
-  background: var(--brand-primary);
-  height: 100%;
-  transition: width 0.4s;
-}
-
-.leaflet-container {
-  border-radius: 1.2rem;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.10);
-}
-
-/* Custom popup styling */
-.leaflet-popup-content-wrapper {
-  border-radius: 1rem;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.10);
-}
-
-/* Responsive tweaks */
-@media (max-width: 600px) {
+@layer components {
   .app-header {
-    font-size: 1.2rem;
-    padding: 0.7rem 1rem;
+    background: var(--brand-primary);
+    color: #fff;
+    padding: 0.6rem 1rem;
+    padding-top: max(0.6rem, env(safe-area-inset-top));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
   }
+
   .card {
-    padding: 1rem;
+    background: var(--brand-surface);
+    border-radius: 1rem;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.07);
+    padding: 1.25rem;
   }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4em;
+    background: var(--brand-primary);
+    color: #fff;
+    border: none;
+    border-radius: 0.6rem;
+    padding: 0.55em 1.1em;
+    font-weight: 600;
+    transition: background 0.15s;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--brand-secondary);
+  }
+  .btn-secondary {
+    background: #e4e4e7;
+    color: #18181b;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: #d4d4d8;
+  }
+  .btn-blue {
+    background: #2563eb;
+  }
+  .btn-blue:hover:not(:disabled) {
+    background: #1d4ed8;
+  }
+  .btn-green {
+    background: var(--brand-success);
+  }
+  .btn-green:hover:not(:disabled) {
+    background: #257f60;
+  }
+  .btn-ghost {
+    background: transparent;
+    color: var(--brand-primary);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: #fde8e8;
+  }
+  .btn-sm {
+    font-size: 0.85rem;
+    padding: 0.35em 0.8em;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.35em 0.85em;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 0.85rem;
+    background: #f4f4f5;
+    color: #3f3f46;
+    border: 1px solid #e4e4e7;
+  }
+  .chip-active {
+    background: var(--brand-primary);
+    color: #fff;
+    border-color: var(--brand-primary);
+  }
+}
+
+/* Leaflet tweaks */
+.leaflet-popup-content-wrapper {
+  border-radius: 0.9rem;
+}
+.leaflet-popup-content {
+  margin: 12px 14px;
+}
+.kt-popup button {
+  border: none;
+  border-radius: 6px;
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.kt-popup button:disabled {
+  opacity: 0.6;
+}
+.kt-user-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 3px solid #fff;
+  box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.25);
 }

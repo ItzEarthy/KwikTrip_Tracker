@@ -1,0 +1,10 @@
+{
+  "name": "KwikTrip Tracker",
+  "short_name": "KwikTrip",
+  "description": "Track which Kwik Trip stores you and your friends have visited.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#d62828",
+  "icons": [{ "src": "/kttlogo.png", "sizes": "800x800", "type": "image/png", "purpose": "any" }]
+}
