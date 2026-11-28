@@ -1,442 +1,373 @@
-import { MapContainer, TileLayer, Marker, Popup, useMap } from "react-leaflet";
-import "leaflet/dist/leaflet.css";
-import { useEffect, useState, useRef, useCallback } from "react";
-import { useParams, useLocation, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MapContainer, Marker, TileLayer } from "react-leaflet";
+import { useNavigate, useParams } from "react-router-dom";
 import L from "leaflet";
-import Filters from "./Filters";
-import FriendsList from "./FriendsList";
-import MapFixer from "./MapFixer";
-import LocationService from "./LocationService";
+import "leaflet/dist/leaflet.css";
+import { api, getLocations } from "../api";
+import { useApp } from "../contexts/AppContext";
+import { useFocus } from "../contexts/FocusContext";
+import { autoLocateEnabled, distanceKm, setAutoLocate, useGeolocation } from "../hooks/useGeolocation";
 import ClusteredMarkers from "./ClusteredMarkers";
+import Filters from "./Filters";
 import Modal from "./Modal";
+import Navbar from "./Navbar";
 import ReviewForm from "./ReviewForm";
 import StoreActivity from "./StoreActivity";
-import { useFocus } from "../contexts/FocusContext";
-const API_BASE = `${window.location.origin}/api`;
 
-import Navbar from "./Navbar";
+const TILE_URL = import.meta.env.VITE_MAP_TILE_URL || "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+const TILE_ATTRIBUTION =
+  import.meta.env.VITE_MAP_ATTRIBUTION || '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-// Custom hook to fix map size
-function ResizeMap() {
-  const map = useMap();
-  useEffect(() => {
-    setTimeout(() => {
-      map.invalidateSize();
-    }, 100);
-  }, [map]);
-  return null;
+const userIcon = L.divIcon({ html: '<div class="kt-user-dot"></div>', className: "", iconSize: [18, 18], iconAnchor: [9, 9] });
+
+function matchesSearch(loc, q) {
+  if (/^\d+$/.test(q)) return String(loc.storeNumber).startsWith(q) || String(loc.zip || "").startsWith(q);
+  const hay = `${loc.name} ${loc.address} ${loc.city} ${loc.state}`.toUpperCase();
+  return q
+    .toUpperCase()
+    .split(/\s+/)
+    .every((w) => hay.includes(w));
 }
 
-const visitedIcon = new L.Icon({
-  iconUrl: "/icons/travel.png",
-  iconSize: [40, 40],
-  iconAnchor: [20, 40],
-  popupAnchor: [0, -36],
-});
-
-const unvisitedIcon = new L.Icon({
-  iconUrl: "/icons/location.png",
-  iconSize: [40, 40],
-  iconAnchor: [20, 40],
-  popupAnchor: [0, -36],
-});
-
-const friendVisitedIcon = new L.Icon({
-  iconUrl: "/icons/friend.png",
-  iconSize: [36, 36],
-  iconAnchor: [18, 36],
-  popupAnchor: [0, -30],
-});
-
-const userIcon = new L.Icon({
-  iconUrl:
-    'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28"><circle cx="14" cy="14" r="10" fill="%23007bff"/></svg>',
-  iconSize: [28, 28],
-  iconAnchor: [14, 14],
-});
-
 export default function MapView() {
-  // mode can be 'self' or 'friend' (persisted in localStorage)
-  const routeParams = useParams();
-  const friendIdParam = routeParams?.friendId;
-  const mode =
-    localStorage.getItem("mode") || (friendIdParam ? "friend" : "self");
-  const [filter, setFilter] = useState({
-    status: "all",
-    state: "all",
-    city: "all",
-  });
+  const { friendId } = useParams();
+  const { user, toast } = useApp();
+  const { focus, clearFocus } = useFocus();
+  const navigate = useNavigate();
+
+  const viewingId = friendId ? Number(friendId) : user.id;
+  const readOnly = viewingId !== user.id;
+
+  const [map, setMap] = useState(null);
   const [locations, setLocations] = useState([]);
   const [visits, setVisits] = useState([]);
-  const [selectedUserId, setSelectedUserId] = useState(null);
-  const [userLocation, setUserLocation] = useState(null);
-  const [mapInstance, setMapInstance] = useState(null);
-  const userCenteredRef = useRef(false);
+  const [activity, setActivity] = useState({});
+  const [viewedName, setViewedName] = useState("");
+  const [filter, setFilter] = useState({ status: "all", state: "all", city: "all" });
+  const [search, setSearch] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+  const [review, setReview] = useState(null); // { visitId, storeNumber, existing }
+  const [reviewsFor, setReviewsFor] = useState(null); // storeNumber
+  const markersRef = useRef(new Map());
+  const geo = useGeolocation();
+  const centeredOnUser = useRef(false);
 
-  // Search state
-  
+  // ------------------------------------------------------------------ data
+  useEffect(() => {
+    getLocations()
+      .then(setLocations)
+      .catch((e) => toast(e.message, "error"));
+  }, [toast]);
 
-  // Review modal state
-  const [reviewModal, setReviewModal] = useState({
-    isOpen: false,
-    visitId: null,
-    storeNumber: null,
-    existingReview: null,
-  });
-  const [activityModal, setActivityModal] = useState({
-    isOpen: false,
-    storeNumber: null,
-  });
-
-  const handleLocationUpdate = useCallback((coords) => {
-    setUserLocation(coords);
-  }, []);
+  const loadVisits = useCallback(
+    () =>
+      api(`/visits/${viewingId}`)
+        .then(setVisits)
+        .catch((e) => {
+          toast(e.status === 403 ? "You can only view friends' maps." : e.message, "error");
+          if (e.status === 403) navigate("/friends");
+        }),
+    [viewingId, toast, navigate]
+  );
 
   useEffect(() => {
-    fetch(`${API_BASE}/locations`)
-      .then((res) => res.json())
-      .then(setLocations);
-
-    // Determine the selected user (priority: route param -> stored selected -> self)
-    const storedSelected = localStorage.getItem("selectedUserId");
-    const selfId = localStorage.getItem("userId");
-
-    // helper to keep state + localStorage in sync
-    const selectUser = (id, newMode) => {
-      if (!id) return;
-      const sid = String(id);
-      setSelectedUserId(sid);
-      localStorage.setItem("selectedUserId", sid);
-      if (newMode) localStorage.setItem("mode", newMode);
-    };
-
-    if (friendIdParam) {
-      selectUser(friendIdParam, "friend");
-    } else if (localStorage.getItem("mode") === "friend" && storedSelected) {
-      selectUser(storedSelected, "friend");
-    } else if (selfId) {
-      selectUser(selfId, "self");
+    loadVisits();
+    if (readOnly) {
+      api(`/users/${viewingId}`)
+        .then((u) => setViewedName(u.nickname))
+        .catch(() => setViewedName("Friend"));
     }
-  }, []);
+  }, [loadVisits, readOnly, viewingId]);
 
-  useEffect(() => {
-    if (!selectedUserId) return;
-    fetch(`${API_BASE}/visits/${selectedUserId}`)
-      .then((res) => res.json())
-      .then(setVisits);
-  }, [selectedUserId]);
+  const loadActivity = useCallback(() => {
+    if (!locations.length) return;
+    api("/locations/activity-batch", { method: "POST", body: { storeNumbers: locations.map((l) => l.storeNumber) } })
+      .then(setActivity)
+      .catch(() => {});
+  }, [locations]);
+  useEffect(loadActivity, [loadActivity]);
 
-  useEffect(() => {
-    if (focus) {
-      focusStore(focus.storeNumber);
+  const visitsByStore = useMemo(() => {
+    const m = new Map();
+    for (const v of visits) {
+      const k = String(v.storeNumber);
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(v); // already newest-first
     }
-  }, [focus]);
+    return m;
+  }, [visits]);
+  const visitedSet = useMemo(() => new Set(visitsByStore.keys()), [visitsByStore]);
 
-  const handleCheckIn = async (storeNumber) => {
-    const userId = localStorage.getItem("userId");
-    if (!userId) {
-      alert("Please log in to check in.");
+  const filtered = useMemo(
+    () =>
+      locations.filter((l) => {
+        const v = visitedSet.has(String(l.storeNumber));
+        if (filter.status === "visited" && !v) return false;
+        if (filter.status === "unvisited" && v) return false;
+        if (filter.state !== "all" && l.state !== filter.state) return false;
+        if (filter.city !== "all" && l.city !== filter.city) return false;
+        return true;
+      }),
+    [locations, visitedSet, filter]
+  );
+
+  const searchResults = useMemo(() => {
+    const q = search.trim();
+    if (q.length < 2) return [];
+    return locations.filter((l) => matchesSearch(l, q)).slice(0, 8);
+  }, [search, locations]);
+
+  // ---------------------------------------------------------------- focus
+  const focusStore = useCallback(
+    (storeNumber) => {
+      const entry = markersRef.current.get(String(storeNumber));
+      if (!map || !entry) return false;
+      map.closePopup();
+      if (entry.cluster) {
+        entry.cluster.zoomToShowLayer(entry.marker, () => entry.marker.openPopup());
+      } else {
+        map.flyTo(entry.marker.getLatLng(), Math.max(map.getZoom(), 14), { duration: 0.8 });
+        map.once("moveend", () => entry.marker.openPopup());
+      }
+      return true;
+    },
+    [map]
+  );
+
+  // "Bring me to" from other pages. Markers are built after locations + visits load, so retry briefly.
+  useEffect(() => {
+    if (!focus || !map || !locations.length) return;
+    let tries = 0;
+    const timer = setInterval(() => {
+      // Make sure filters don't hide the store we're bringing the user to.
+      if (tries === 0) setFilter((f) => (f.status === "all" && f.state === "all" && f.city === "all" ? f : { status: "all", state: "all", city: "all" }));
+      if (focusStore(focus.storeNumber) || ++tries > 20) {
+        clearInterval(timer);
+        clearFocus();
+      }
+    }, 150);
+    return () => clearInterval(timer);
+  }, [focus, map, locations.length, focusStore, clearFocus]);
+
+  // ------------------------------------------------------------- location
+  useEffect(() => {
+    if (autoLocateEnabled()) geo.start();
+  }, [geo.start]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (geo.position && map && !centeredOnUser.current) {
+      centeredOnUser.current = true;
+      map.flyTo([geo.position.lat, geo.position.lng], 12, { duration: 0.8 });
+    }
+  }, [geo.position, map]);
+
+  useEffect(() => {
+    if (geo.status === "denied") toast("Location permission is blocked for this site in your browser settings.", "error");
+    if (geo.status === "unavailable") toast("Couldn't get your location.", "error");
+  }, [geo.status, toast]);
+
+  const locateMe = () => {
+    if (geo.position && map) {
+      map.flyTo([geo.position.lat, geo.position.lng], Math.max(map.getZoom(), 12), { duration: 0.6 });
       return;
     }
-    try {
-      const response = await fetch(`${API_BASE}/visits`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          storeNumber,
-          userId,
-          visitDate: new Date().toISOString(),
-        }),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        // Refresh visits data without page reload
-        const visitsRes = await fetch(`${API_BASE}/visits/${userId}`);
-        const visitsData = await visitsRes.json();
-        setVisits(visitsData);
-
-        // Open review modal
-        setReviewModal({ isOpen: true, visitId: result.id, storeNumber, existingReview: null });
-
-        // Optional: Show a toast notification
-        const notification = document.createElement("div");
-        notification.style.cssText =
-          "position:fixed;top:80px;left:50%;transform:translateX(-50%);background:#16a34a;color:white;padding:12px 24px;border-radius:8px;z-index:10000;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.15);";
-        notification.textContent = `✅ Store #${storeNumber} added!`;
-        document.body.appendChild(notification);
-        setTimeout(() => notification.remove(), 3000);
-      } else {
-        alert("Failed to check in. Please try again.");
-      }
-    } catch (error) {
-      console.error("Check-in error:", error);
-      alert("An error occurred. Please try again.");
+    centeredOnUser.current = false;
+    geo.start();
+    if (!autoLocateEnabled()) {
+      toast("Tip: turn on “Find me when the map opens” in Profile & Settings.", "info");
     }
   };
 
-  const handleAddReview = (visitId, storeNumber) => {
-    setReviewModal({ isOpen: true, visitId, storeNumber, existingReview: null });
+  const nearestUnvisited = () => {
+    if (!geo.position) return;
+    let best = null;
+    for (const l of locations) {
+      if (visitedSet.has(String(l.storeNumber))) continue;
+      const d = distanceKm(geo.position, { lat: +l.latitude, lng: +l.longitude });
+      if (!best || d < best.d) best = { l, d };
+    }
+    if (!best) return toast("You've been to every store! 🎉");
+    setFilter({ status: "all", state: "all", city: "all" });
+    setTimeout(() => focusStore(best.l.storeNumber), 50);
+    toast(`${best.l.name}: ${(best.d * 0.621371).toFixed(1)} mi away`, "info");
   };
 
-  const handleViewActivity = (storeNumber) => {
-    setActivityModal({ isOpen: true, storeNumber });
+  // -------------------------------------------------------------- actions
+  const openReview = async (storeNumber) => {
+    const latest = visitsByStore.get(String(storeNumber))?.[0];
+    if (!latest) return;
+    let existing = null;
+    if (latest.reviewId) existing = await api(`/visits/${latest.id}/review`).catch(() => null);
+    map?.closePopup();
+    setReview({ visitId: latest.id, storeNumber, existing });
   };
 
-  const handleReviewSuccess = () => {
-    setReviewModal({ isOpen: false, visitId: null, storeNumber: null });
-    // Refresh visits to update any stats
-    const userId = localStorage.getItem("userId");
-    if (userId && selectedUserId) {
-      fetch(`${API_BASE}/visits/${selectedUserId}`)
-        .then((res) => res.json())
-        .then(setVisits)
-        .catch((e) => console.error("Failed to refresh visits:", e));
+  const handleAction = async (action, storeNumber, btn) => {
+    if (action === "reviews") {
+      map?.closePopup();
+      setReviewsFor(storeNumber);
+    } else if (action === "review") {
+      openReview(storeNumber);
+    } else if (action === "checkin") {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Checking in…";
+      }
+      try {
+        const { id } = await api("/visits", { method: "POST", body: { storeNumber } });
+        await loadVisits();
+        toast(`Checked in at store #${storeNumber} ✅`);
+        map?.closePopup();
+        setReview({ visitId: id, storeNumber, existing: null, isNew: true });
+      } catch (e) {
+        toast(e.message, "error");
+        if (btn) btn.disabled = false;
+      }
+    } else if (action === "undo") {
+      const latest = visitsByStore.get(String(storeNumber))?.[0];
+      if (!latest) return;
+      const warn = latest.reviewId ? "\n\nThis also deletes the review and photos for that visit." : "";
+      if (!window.confirm(`Remove your most recent check-in at store #${storeNumber}?${warn}`)) return;
+      try {
+        await api(`/visits/${latest.id}`, { method: "DELETE" });
+        map?.closePopup();
+        await loadVisits();
+        loadActivity();
+        toast("Check-in removed.");
+      } catch (e) {
+        toast(e.message, "error");
+      }
     }
   };
 
-  const isVisited = (storeNumber) =>
-    visits.some((v) => v.storeNumber === storeNumber);
-
-  const isFriend =
-    mode === "friend" && selectedUserId !== localStorage.getItem("userId");
-
-  
-
-  const openLocationPopup = (loc) => {
-    if (!mapInstance || !loc) return;
-    const visited = isVisited(loc.storeNumber);
-    const html = `
-      <div style="font-family:inherit;max-width:300px">
-        <div><strong>${loc.name}</strong><br/>${loc.address}<br/>${loc.city}, ${loc.state} ${loc.zip}</div>
-        ${visited ? '<div style="color:#16a34a;font-weight:600;margin-top:6px">✅ Already Visited</div>' : ""}
-      </div>
-    `;
-
-    // Ensure numeric coordinates
-    const lat = parseFloat(loc.latitude);
-    const lng = parseFloat(loc.longitude);
-
-    // Some environments may have the map not fully ready/laid out when we try to center.
-    // Use whenReady + invalidateSize, then setView and open popup after a short delay.
-    try {
-      mapInstance.whenReady(() => {
-        try {
-          mapInstance.invalidateSize();
-        } catch (e) {}
-        setTimeout(() => {
-          mapInstance.setView([lat, lng], 15);
-          L.popup({ maxWidth: 360, className: "kwik-search-popup" })
-            .setLatLng([lat, lng])
-            .setContent(html)
-            .openOn(mapInstance);
-        }, 120);
-      });
-    } catch (e) {
-      // Fallback: try immediately
-      mapInstance.setView([lat, lng], 15);
-      L.popup({ maxWidth: 360, className: "kwik-search-popup" })
-        .setLatLng([lat, lng])
-        .setContent(html)
-        .openOn(mapInstance);
-    }
-
-    // clear any previous search UI state (search removed)
+  const closeReview = () => setReview(null);
+  const reviewSaved = () => {
+    setReview(null);
+    loadVisits();
+    loadActivity();
+    toast("Review saved ⭐");
   };
 
-  // If another component requested a focus on a store, handle it once locations are loaded
-  useEffect(() => {
-    const focusKey = "focusStoreNumber";
-    const focus = localStorage.getItem(focusKey);
-    if (!focus) return;
-
-    // delegate to centralized helper which will retry until ready
-    focusStore(focus);
-  }, [locations, mapInstance]);
-
-  // Also support focusing via a `?focus=<storeNumber>` query param (more reliable when navigating)
-  const location = useLocation();
-  const navigate = useNavigate();
-  // Centralized focus helper: retry until mapInstance and locations are ready
-  const focusStore = (storeNumber) => {
-    if (!storeNumber) return;
-    let attempts = 0;
-    const maxAttempts = 12;
-
-    const attempt = () => {
-      attempts += 1;
-      const loc = locations.find((l) => String(l.storeNumber) === String(storeNumber));
-      if (loc && mapInstance) {
-        openLocationPopup(loc);
-        // cleanup localStorage marker
-        try { localStorage.removeItem('focusStoreNumber'); } catch (e) {}
-        return;
-      }
-
-      if (attempts < maxAttempts) setTimeout(attempt, 300);
-    };
-
-    attempt();
-  };
-
-  useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const focus = params.get("focus");
-    if (!focus) return;
-
-    focusStore(focus);
-    // remove the query param from history
-    try { navigate(location.pathname, { replace: true }); } catch (e) {}
-  }, [location.search, locations, mapInstance, navigate]);
-
-  // Listen for same-window focus requests (dispatched by other components)
-  useEffect(() => {
-    const handler = (e) => {
-      const store = e?.detail || localStorage.getItem('focusStoreNumber');
-      if (!store) return;
-      focusStore(store);
-    };
-
-    window.addEventListener('kwik:focusStore', handler);
-    return () => window.removeEventListener('kwik:focusStore', handler);
-  }, [locations, mapInstance]);
-
-  function RecenterControl({ position }) {
-    const map = useMap();
-    if (!position) return null;
-
-    return (
-      <div style={{ position: "absolute", top: 10, right: 10, zIndex: 1000 }}>
-        <button
-          className="bg-white bg-opacity-90 text-black px-3 py-1 rounded shadow"
-          onClick={() =>
-            map.setView([position.lat, position.lng], map.getZoom() || 13)
-          }
-        >
-          ⤢ Center
-        </button>
-      </div>
-    );
-  }
-
-  function UserMarkerWrapper({ position }) {
-    const map = useMap();
-    useEffect(() => {
-      if (!position) return;
-      // center map on user only on first location fix (persistent across renders)
-      if (!userCenteredRef.current) {
-        map.setView([position.lat, position.lng], 13);
-        userCenteredRef.current = true;
-      }
-    }, [position, map]);
-
-    if (!position) return null;
-
-    return (
-      <Marker position={[position.lat, position.lng]} icon={userIcon}>
-        <Popup>You are here</Popup>
-      </Marker>
-    );
-  }
-
+  // ---------------------------------------------------------------- render
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden">
-      <Navbar />
+    <div className="h-full flex flex-col">
+      <Navbar title={readOnly ? `${viewedName || "Friend"}'s map` : "Map"} />
 
-      <div className="flex-none z-10 p-2 space-y-2 relative">
-        {mode === "friend" && (
-          <FriendsList
-            selectedUserId={selectedUserId}
-            onSelect={setSelectedUserId}
-          />
+      <div className="relative z-[500] bg-white border-b border-zinc-200 px-3 py-2 flex flex-col gap-2">
+        {readOnly && (
+          <div className="flex items-center justify-between text-sm bg-blue-50 text-blue-900 rounded-lg px-3 py-1.5">
+            <span>
+              Viewing <strong>{viewedName}</strong>'s visits ({visitedSet.size} stores)
+            </span>
+            <button className="btn btn-blue btn-sm" onClick={() => navigate("/map")}>
+              My map
+            </button>
+          </div>
         )}
-        <div className="flex items-center gap-2">
-          <Filters locations={locations} visits={visits} onFilter={setFilter} />
+        <div className="flex gap-2">
+          <div className="relative flex-1">
+            <input
+              type="search"
+              placeholder="Search store #, city, address…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full py-1.5"
+              aria-label="Search stores"
+            />
+            {searchResults.length > 0 && (
+              <ul className="absolute left-0 right-0 top-full mt-1 bg-white rounded-lg shadow-lg border border-zinc-200 max-h-72 overflow-y-auto z-[1000]">
+                {searchResults.map((l) => (
+                  <li key={l.storeNumber}>
+                    <button
+                      className="w-full text-left px-3 py-2 hover:bg-zinc-100 text-sm"
+                      onClick={() => {
+                        setSearch("");
+                        setFilter({ status: "all", state: "all", city: "all" });
+                        setTimeout(() => focusStore(l.storeNumber), 50);
+                      }}
+                    >
+                      <span className="font-semibold">{l.name}</span>
+                      {visitedSet.has(String(l.storeNumber)) && <span className="ml-1">✅</span>}
+                      <div className="text-xs text-zinc-500">
+                        {l.address}, {l.city}, {l.state}
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <button className={`btn btn-sm ${showFilters ? "" : "btn-secondary"}`} onClick={() => setShowFilters((s) => !s)}>
+            Filters
+          </button>
+        </div>
+        {showFilters && <Filters locations={locations} visitedSet={visitedSet} filter={filter} onChange={setFilter} />}
+      </div>
+
+      <div className="relative flex-1 min-h-0">
+        <MapContainer ref={setMap} center={[44.4, -91.5]} zoom={7} className="h-full w-full" zoomControl={false}>
+          <TileLayer url={TILE_URL} attribution={TILE_ATTRIBUTION} maxZoom={19} />
+          <ClusteredMarkers
+            locations={filtered}
+            visitsByStore={visitsByStore}
+            activity={activity}
+            readOnly={readOnly}
+            viewedName={viewedName}
+            onAction={handleAction}
+            markersRef={markersRef}
+          />
+          {geo.position && <Marker position={[geo.position.lat, geo.position.lng]} icon={userIcon} interactive={false} />}
+        </MapContainer>
+
+        <div className="absolute right-3 bottom-6 z-[500] flex flex-col gap-2 items-end">
+          {geo.position && !readOnly && (
+            <button className="btn shadow-lg" onClick={nearestUnvisited}>
+              🎯 Nearest unvisited
+            </button>
+          )}
+          <button
+            className="btn btn-secondary shadow-lg bg-white"
+            onClick={locateMe}
+            title="Show my location (stays on this device)"
+          >
+            {geo.status === "locating" ? "⏳ Locating…" : "📍 Locate me"}
+          </button>
+          {geo.status === "on" && (
+            <button
+              className="text-xs text-zinc-600 bg-white/90 rounded px-2 py-0.5 shadow"
+              onClick={() => {
+                geo.stop();
+                setAutoLocate(false);
+              }}
+            >
+              Stop using my location
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="flex-grow relative z-0">
-        <MapContainer
-          center={[44.95, -92.95]}
-          zoom={7}
-          className="h-full w-full"
-          whenCreated={(map) => setMapInstance(map)}
-        >
-          <TileLayer
-            url="https://tile.jawg.io/af06ba33-f6df-4eb7-80a2-a81fd169c187/{z}/{x}/{y}.png?access-token=eaVAmuImVyZ14hXBuyquvFt5SXhDdfbcULGgL3DBhSbqntHqoFRbNxmHhsUMHKwo"
-            attribution='Map data © <a href="https://www.openstreetmap.org/">OpenStreetMap</a> & <a href="https://www.jawg.io">Jawg</a>'
+      <Modal isOpen={!!review} onClose={closeReview} title={review ? `${review.existing ? "Edit" : "Add a"} review · Store #${review.storeNumber}` : ""}>
+        {review && (
+          <ReviewForm
+            visitId={review.visitId}
+            existingReview={review.existing}
+            onSuccess={reviewSaved}
+            onCancel={closeReview}
+            skipLabel={review.isNew ? "Skip for now" : "Cancel"}
           />
-          {(() => {
-            const filteredLocations = locations.filter((loc) => {
-              const visited = isVisited(loc.storeNumber);
-
-              if (filter.status === "visited" && !visited) return false;
-              if (filter.status === "unvisited" && visited) return false;
-              if (filter.state !== "all" && loc.state !== filter.state)
-                return false;
-              if (filter.city !== "all" && loc.city !== filter.city)
-                return false;
-
-              return true;
-            });
-
-            return (
-              <ClusteredMarkers
-                locations={filteredLocations}
-                visits={visits}
-                onCheckIn={handleCheckIn}
-                onAddReview={handleAddReview}
-                onViewActivity={handleViewActivity}
-              />
-            );
-          })()}
-          <UserMarkerWrapper position={userLocation} />
-          <RecenterControl position={userLocation} />
-          <LocationService onLocationUpdate={handleLocationUpdate} />
-          <MapFixer />
-          <ResizeMap />
-        </MapContainer>
-      </div>
-
-      {/* Review Modal */}
-      <Modal
-        isOpen={reviewModal.isOpen}
-          onClose={() =>
-          setReviewModal({ isOpen: false, visitId: null, storeNumber: null, existingReview: null })
-        }
-        title={`Review Store #${reviewModal.storeNumber}`}
-      >
-        <ReviewForm
-          visitId={reviewModal.visitId}
-          storeNumber={reviewModal.storeNumber}
-          existingReview={reviewModal.existingReview}
-          onSuccess={handleReviewSuccess}
-          onCancel={() =>
-            setReviewModal({ isOpen: false, visitId: null, storeNumber: null, existingReview: null })
-          }
-        />
+        )}
       </Modal>
 
-      {/* Activity Modal */}
-      <Modal
-        isOpen={activityModal.isOpen}
-        onClose={() => setActivityModal({ isOpen: false, storeNumber: null })}
-        title={`Reviews for Store #${activityModal.storeNumber}`}
-      >
-        <StoreActivity
-          storeNumber={activityModal.storeNumber}
-          onClose={() => setActivityModal({ isOpen: false, storeNumber: null })}
-            onEdit={(review) => {
-            // Open review modal to edit existing review
-            setActivityModal({ isOpen: false, storeNumber: null });
-            setReviewModal({ isOpen: true, visitId: review.visitId, storeNumber: activityModal.storeNumber, existingReview: review });
-          }}
-            onBringTo={(storeNumber) => {
-                const loc = locations.find((l) => String(l.storeNumber) === String(storeNumber));
-                if (loc) openLocationPopup(loc);
-                setActivityModal({ isOpen: false, storeNumber: null });
+      <Modal isOpen={!!reviewsFor} onClose={() => setReviewsFor(null)} title={`Reviews · Store #${reviewsFor ?? ""}`}>
+        {reviewsFor && (
+          <StoreActivity
+            storeNumber={reviewsFor}
+            onEdit={(r) => {
+              setReviewsFor(null);
+              setReview({ visitId: r.visitId, storeNumber: r.storeNumber, existing: r });
             }}
-        />
+          />
+        )}
       </Modal>
     </div>
   );

@@ -1,88 +1,74 @@
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
+import { api } from "../api";
 
-const API_BASE = `${window.location.origin}/api`;
+const LABELS = [
+  ["overall", "⭐ Overall"],
+  ["clean", "🧼 Clean"],
+  ["staff", "👥 Staff"],
+  ["hotspot", "☕ Hot Spot"],
+  ["bathroom", "🚻 Bathroom"],
+  ["vibe", "✨ Vibe"],
+];
 
-const RatingBar = ({ label, rating, icon }) => {
-  if (!rating) return null;
-  
-  const percentage = (rating / 5) * 100;
-  const color = rating >= 4 ? '#16a34a' : rating >= 3 ? '#facc15' : '#dc2626';
-  
-  return (
-    <div className="flex items-center gap-2 text-sm">
-      <span className="w-20 text-gray-700" title={label}>{icon}</span>
-      <div className="flex-1 bg-gray-200 rounded-full h-2 overflow-hidden">
-        <div 
-          className="h-full rounded-full transition-all"
-          style={{ width: `${percentage}%`, backgroundColor: color }}
-        />
-      </div>
-      <span className="w-12 text-right font-medium" style={{ color }}>
-        {rating.toFixed(1)}
-      </span>
-    </div>
-  );
-};
+function average(ratings) {
+  if (ratings.overall != null) return ratings.overall;
+  const vals = Object.values(ratings).filter((v) => v != null);
+  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+}
+
+// Cache per page load so long lists don't refetch the same store.
+const cache = new Map();
 
 export default function StoreStats({ storeNumber, compact = false }) {
-  const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [stats, setStats] = useState(() => cache.get(String(storeNumber)) || null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/locations/${storeNumber}/stats`)
-      .then(res => res.json())
-      .then(data => {
-        setStats(data);
-        setLoading(false);
+    const key = String(storeNumber);
+    api(`/locations/${encodeURIComponent(key)}/stats`)
+      .then((s) => {
+        cache.set(key, s);
+        setStats(s);
       })
-      .catch(() => setLoading(false));
+      .catch(() => {});
   }, [storeNumber]);
 
-  if (loading) {
-    return <div className="text-sm text-gray-500">Loading ratings...</div>;
+  if (!stats) return compact ? null : <div className="text-sm text-zinc-400">Loading ratings…</div>;
+  const avg = average(stats.ratings);
+  if (!stats.totalReviews || avg == null) {
+    return compact ? <span className="text-xs text-zinc-400">No ratings yet</span> : null;
   }
-
-  if (!stats || stats.totalReviews === 0) {
-    return (
-      <div className="text-sm text-gray-500 italic">
-        No ratings yet. Be the first to review!
-      </div>
-    );
-  }
-
-  const { ratings, totalReviews } = stats;
 
   if (compact) {
-    const avgRating = ratings.overall || 
-      (Object.values(ratings).filter(r => r !== null).reduce((a, b) => a + b, 0) / 
-       Object.values(ratings).filter(r => r !== null).length);
-    
-    if (!avgRating) return null;
-
     return (
-      <div className="flex items-center gap-2 text-sm">
-        <span className="text-yellow-500 text-lg">★</span>
-        <span className="font-semibold">{avgRating.toFixed(1)}</span>
-        <span className="text-gray-600">({totalReviews} {totalReviews === 1 ? 'review' : 'reviews'})</span>
-      </div>
+      <span className="text-sm whitespace-nowrap">
+        <span className="text-yellow-500">★</span> <strong>{avg.toFixed(1)}</strong>{" "}
+        <span className="text-zinc-500 text-xs">({stats.totalReviews})</span>
+      </span>
     );
   }
 
   return (
-    <div className="store-stats bg-gray-50 rounded-lg p-3 mt-2">
-      <h4 className="font-bold text-sm mb-2 flex items-center gap-2">
-        ✨ Vibe Check
-        <span className="text-xs font-normal text-gray-600">
-          ({totalReviews} {totalReviews === 1 ? 'review' : 'reviews'})
-        </span>
-      </h4>
-      <div className="space-y-1.5">
-        <RatingBar label="Overall" rating={ratings.overall} icon="⭐ Overall" />
-        <RatingBar label="Clean" rating={ratings.clean} icon="🧼 Clean" />
-        <RatingBar label="Staff" rating={ratings.staff} icon="👥 Staff" />
-        <RatingBar label="Hotspot" rating={ratings.hotspot} icon="☕ Hotspot" />
-        <RatingBar label="Bathroom" rating={ratings.bathroom} icon="🚻 Bathroom" />
-        <RatingBar label="Vibe" rating={ratings.vibe} icon="✨ Vibe" />
+    <div className="bg-zinc-50 rounded-xl p-3">
+      <div className="font-bold text-sm mb-2">
+        Vibe check <span className="font-normal text-zinc-500 text-xs">({stats.totalReviews} review{stats.totalReviews === 1 ? "" : "s"})</span>
+      </div>
+      <div className="flex flex-col gap-1">
+        {LABELS.map(([k, label]) => {
+          const v = stats.ratings[k];
+          if (v == null) return null;
+          const color = v >= 4 ? "#16a34a" : v >= 3 ? "#ca8a04" : "#dc2626";
+          return (
+            <div key={k} className="flex items-center gap-2 text-sm">
+              <span className="w-24 text-zinc-700">{label}</span>
+              <div className="flex-1 bg-zinc-200 rounded-full h-2 overflow-hidden">
+                <div className="h-full rounded-full" style={{ width: `${(v / 5) * 100}%`, background: color }} />
+              </div>
+              <span className="w-8 text-right font-semibold" style={{ color }}>
+                {v.toFixed(1)}
+              </span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

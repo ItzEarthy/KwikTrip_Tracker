@@ -1,6 +1,9 @@
-/backend/node_modules/
-backend/package-lock.json
-package-lock.json
-/backend/data
-/frontend/node_modules/
-/node_modules
+node_modules/
+/backend/data/
+/backend/uploads/
+/frontend/dist/
+.env
+.env.local
+*.log
+*.db
+*.db-journal

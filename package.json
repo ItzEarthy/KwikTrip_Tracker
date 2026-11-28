@@ -1,22 +1,14 @@
 {
   "name": "kwiktrip-tracker",
-  "version": "1.0.0",
-  "main": "convert-csv.js",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Track visits to Kwik Trip / Kwik Star stores with friends.",
   "scripts": {
-    "prepare-data": "node convert-csv.js",
-    "build": "npm run prepare-data && echo Build step placeholder",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "update-stores": "node convert-csv.js",
+    "test": "npm --prefix backend test",
+    "lint": "npm --prefix frontend run lint"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "description": "",
   "dependencies": {
-    "bcrypt": "^6.0.0",
-    "bcryptjs": "^3.0.2",
-    "csv-parser": "^3.2.0",
-    "express": "^5.1.0",
-    "react-router-dom": "^7.6.2",
-    "uuid": "^11.1.0"
+    "csv-parser": "^3.2.0"
   }
 }

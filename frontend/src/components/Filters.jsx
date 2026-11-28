@@ -1,112 +1,68 @@
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 
-export default function Filters({ locations, visits, onFilter }) {
-  const [status, setStatus] = useState("all");
-  const [state, setState] = useState("all");
-  const [city, setCity] = useState("all");
-  const [citySearch, setCitySearch] = useState("");
+// Controlled filter bar: status, state and city. Shows progress for the current selection.
+export default function Filters({ locations, visitedSet, filter, onChange }) {
+  const states = useMemo(() => Array.from(new Set(locations.map((l) => l.state))).sort(), [locations]);
+  const cities = useMemo(
+    () =>
+      Array.from(new Set(locations.filter((l) => filter.state === "all" || l.state === filter.state).map((l) => l.city))).sort(),
+    [locations, filter.state]
+  );
 
-  const visitedStoreNumbers = new Set(visits.map((v) => v.storeNumber));
-  const filteredLocations = locations.filter((l) => {
-  if (state !== "all" && l.state !== state) return false;
-  if (city !== "all" && l.city !== city) return false;
-  return true;
-});
+  const inScope = locations.filter(
+    (l) => (filter.state === "all" || l.state === filter.state) && (filter.city === "all" || l.city === filter.city)
+  );
+  const visited = inScope.filter((l) => visitedSet.has(String(l.storeNumber))).length;
+  const percent = inScope.length ? Math.round((visited / inScope.length) * 100) : 0;
 
-const total = filteredLocations.length;
-const visited = filteredLocations.filter((l) =>
-  visitedStoreNumbers.has(l.storeNumber)
-).length;
-
-const percent = total ? Math.round((visited / total) * 100) : 0;
-
-
-  const allStates = Array.from(new Set(locations.map((l) => l.state))).sort();
-
-  const filteredCities = Array.from(
-    new Set(
-      locations
-        .filter((l) => state === "all" || l.state === state)
-        .map((l) => l.city)
-    )
-  )
-    .filter((c) => c.toLowerCase().includes(citySearch.toLowerCase()))
-    .sort();
-
-  useEffect(() => {
-    onFilter({ status, city, state });
-  }, [status, city, state]);
+  const set = (patch) => onChange({ ...filter, ...patch });
 
   return (
-    <div className="card flex flex-col gap-3 md:flex-row md:items-center md:justify-between text-sm">
-      <div className="flex flex-wrap gap-2 items-center">
-        <span className="font-medium">Filter:</span>
-        {["all", "visited", "unvisited"].map((opt) => (
+    <div className="flex flex-col gap-2 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          ["all", "All"],
+          ["visited", "Visited"],
+          ["unvisited", "Not visited"],
+        ].map(([value, label]) => (
           <button
-            key={opt}
-            className={`btn ${status === opt ? (opt === "visited" ? "btn-success" : opt === "unvisited" ? "btn-danger" : "btn-primary") : "btn-outline"}`}
-            onClick={() => setStatus(opt)}
+            key={value}
+            type="button"
+            className={`chip ${filter.status === value ? "chip-active" : ""}`}
+            onClick={() => set({ status: value })}
           >
-            {opt === "all"
-              ? "All"
-              : opt === "visited"
-              ? "Visited"
-              : "Not Visited"}
+            {label}
           </button>
         ))}
+        <select value={filter.state} onChange={(e) => set({ state: e.target.value, city: "all" })} className="py-1" aria-label="State">
+          <option value="all">All states</option>
+          {states.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+        <input
+          list="kt-city-options"
+          placeholder="Any city"
+          aria-label="City"
+          className="py-1 w-36"
+          value={filter.city === "all" ? "" : filter.city}
+          onChange={(e) => set({ city: e.target.value.trim() ? e.target.value.toUpperCase() : "all" })}
+        />
+        <datalist id="kt-city-options">
+          {cities.map((c) => (
+            <option key={c} value={c} />
+          ))}
+        </datalist>
       </div>
-      <div className="flex flex-col gap-1 md:flex-row md:items-center">
-        <div className="flex items-center gap-2">
-          <label className="font-medium">State:</label>
-          <select
-            value={state}
-            onChange={(e) => {
-              setState(e.target.value);
-              setCity("all");
-              setCitySearch("");
-            }}
-            className="w-auto"
-          >
-            <option value="all">All</option>
-            {allStates.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
+      <div className="flex items-center gap-2">
+        <div className="flex-1 h-2.5 rounded-full bg-zinc-200 overflow-hidden">
+          <div className="h-full bg-brand-success transition-all duration-500" style={{ width: `${percent}%` }} />
         </div>
-        <div className="flex flex-col md:flex-row md:items-center gap-2">
-          <label className="font-medium">City:</label>
-          <input
-            type="text"
-            list="city-options"
-            placeholder="Search or pick city"
-            className="w-full md:w-48"
-            value={city === "all" ? "" : city}
-            onChange={(e) => {
-              const val = e.target.value;
-              if (val === "" || val.toLowerCase() === "all") {
-                setCity("all");
-              } else {
-                setCity(val);
-              }
-            }}
-          />
-          <datalist id="city-options">
-            <option value="All" />
-            {filteredCities.map((c) => (
-              <option key={c} value={c} />
-            ))}
-          </datalist>
-        </div>
-      </div>
-      <div className="flex flex-col md:items-end w-full md:w-auto">
-        <div className="w-full md:w-64" style={{ background: 'var(--brand-gray)', borderRadius: '8px', height: '1.1rem', overflow: 'hidden' }}>
-          <div style={{ background: 'var(--brand-success)', height: '100%', width: `${percent}%`, transition: 'width 0.4s' }} />
-        </div>
-        <p className="text-xs mt-1 text-center md:text-right" style={{ color: 'var(--brand-accent)' }}>
-          {visited} of {total} stores visited ({percent}%)
-        </p>
+        <span className="text-xs text-zinc-600 whitespace-nowrap">
+          {visited} / {inScope.length} visited ({percent}%)
+        </span>
       </div>
     </div>
   );

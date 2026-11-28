@@ -1,33 +1,31 @@
 import { useNavigate } from "react-router-dom";
+import { useApp } from "../contexts/AppContext";
 
-export default function Navbar({
-  title = "KwikTrip Tracker",
-  onBack,
-  onLogout,
-}) {
+export default function Navbar({ title = "KwikTrip Tracker", onBack }) {
   const navigate = useNavigate();
+  const { openHistory } = useApp();
 
   return (
-    <header className="navbar app-header flex items-center justify-between">
+    <header className="app-header">
       <button
         onClick={onBack || (() => navigate("/"))}
-        className="text-white font-bold text-lg bg-transparent border-none"
-        style={{ background: "transparent", fontSize: "1.2rem" }}
-        aria-label="Back"
+        className="text-white text-xl w-9 h-9 rounded-full hover:bg-white/15"
+        aria-label="Back to home"
       >
-        ⬅
+        ←
       </button>
-
-      <div className="flex items-center gap-2">
-        <img
-          src="/kttlogo.png"
-          alt="KwikTrip Logo"
-          style={{ height: "32px", width: "32px" }}
-        />
-        <h1 className="text-white text-xl font-bold">{title}</h1>
+      <div className="flex items-center gap-2 min-w-0">
+        <img src="/kttlogo.png" alt="" className="w-7 h-7" />
+        <h1 className="text-white text-lg font-bold truncate">{title}</h1>
       </div>
-
-      {/* logout removed from top header */}
+      <button
+        onClick={openHistory}
+        className="text-white text-xl w-9 h-9 rounded-full hover:bg-white/15"
+        aria-label="Visit history"
+        title="Visit history"
+      >
+        📋
+      </button>
     </header>
   );
 }
