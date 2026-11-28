@@ -1,6 +1,6 @@
 // Session handling: a signed token in an httpOnly cookie.
-// The token carries the user id plus a fingerprint of the password hash, so
-// changing a password signs out every other session for that user.
+// The token carries the user id plus the user's sessionVersion; changing a
+// password bumps sessionVersion, which signs out every other session.
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -26,13 +26,11 @@ const b64url = (buf) => Buffer.from(buf).toString("base64url");
 function createAuth(db) {
   const secret = loadSecret();
   const sign = (data) => crypto.createHmac("sha256", secret).update(data).digest("base64url");
-  // Keyed (HMAC) fingerprint of the stored bcrypt hash: changes whenever the password changes.
-  const fingerprint = (storedHash) => crypto.createHmac("sha256", secret).update("pw:" + storedHash).digest("hex").slice(0, 16);
 
   function issueToken(user) {
     const now = Math.floor(Date.now() / 1000);
     const payload = b64url(
-      JSON.stringify({ uid: user.id, pf: fingerprint(user.password), iat: now, exp: now + config.SESSION_DAYS * 86400 })
+      JSON.stringify({ uid: user.id, sv: user.sessionVersion || 0, iat: now, exp: now + config.SESSION_DAYS * 86400 })
     );
     return `${payload}.${sign(payload)}`;
   }
@@ -49,8 +47,9 @@ function createAuth(db) {
       return null;
     }
     if (!data.exp || data.exp < Math.floor(Date.now() / 1000)) return null;
-    const user = db.prepare("SELECT id, username, nickname, password, isAdmin FROM users WHERE id = ?").get(data.uid);
-    if (!user || fingerprint(user.password) !== data.pf) return null;
+    const user = db.prepare("SELECT id, username, nickname, isAdmin, sessionVersion FROM users WHERE id = ?").get(data.uid);
+    // sessionVersion goes up when the password changes, which invalidates older sessions.
+    if (!user || (user.sessionVersion || 0) !== data.sv) return null;
     return user;
   }
 

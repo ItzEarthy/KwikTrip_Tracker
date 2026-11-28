@@ -123,6 +123,11 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_friends_friend ON friends(friendId);
     `);
   },
+  // 2: per-user session version, bumped on password change to sign out other devices
+  (db) => {
+    const cols = db.prepare("PRAGMA table_info(users)").all().map((c) => c.name);
+    if (!cols.includes("sessionVersion")) db.exec("ALTER TABLE users ADD COLUMN sessionVersion INTEGER NOT NULL DEFAULT 0");
+  },
 ];
 
 function runMigrations(db) {

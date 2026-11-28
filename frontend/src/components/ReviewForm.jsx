@@ -159,7 +159,7 @@ export default function ReviewForm({ visitId, existingReview, onSuccess, onCance
 function Thumb({ src, onRemove, disabled }) {
   return (
     <div className="relative">
-      <img src={src} alt="" className="w-20 h-20 object-cover rounded-lg border border-zinc-200" />
+      <div role="img" aria-label="Photo" className="w-20 h-20 rounded-lg border border-zinc-200 bg-cover bg-center" style={{ backgroundImage: `url("${src}")` }} />
       <button
         type="button"
         onClick={onRemove}

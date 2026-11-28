@@ -75,7 +75,7 @@ function createRouter({ db, auth, locations }) {
     try {
       if (fs.existsSync(full)) fs.unlinkSync(full);
     } catch (e) {
-      console.error("Could not delete upload", full, e.message);
+      console.error("Could not delete upload:", name.replace(/[^w.-]/g, "_"), e.code || "error");
     }
   };
 
@@ -185,8 +185,9 @@ function createRouter({ db, auth, locations }) {
     }
     if (!validPassword(newPassword)) return res.status(400).json({ error: "Password must be at least 6 characters." });
     const hash = await bcrypt.hash(newPassword, 10);
-    db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hash, req.user.id);
-    auth.setSessionCookie(req, res, { ...user, password: hash }); // keep this device signed in
+    db.prepare("UPDATE users SET password = ?, sessionVersion = COALESCE(sessionVersion, 0) + 1 WHERE id = ?").run(hash, req.user.id);
+    // Keep this device signed in with a fresh session.
+    auth.setSessionCookie(req, res, db.prepare("SELECT id, sessionVersion FROM users WHERE id = ?").get(req.user.id));
     res.json({ success: true });
   });
 
@@ -643,7 +644,7 @@ function createRouter({ db, auth, locations }) {
     }
     if (password) {
       if (!validPassword(password)) return res.status(400).json({ error: "Password must be at least 6 characters." });
-      db.prepare("UPDATE users SET password = ? WHERE id = ?").run(await bcrypt.hash(password, 10), id);
+      db.prepare("UPDATE users SET password = ?, sessionVersion = COALESCE(sessionVersion, 0) + 1 WHERE id = ?").run(await bcrypt.hash(password, 10), id);
     }
     if (isAdmin !== undefined) {
       if (id === req.user.id && !isAdmin) return res.status(400).json({ error: "You can't demote yourself." });
