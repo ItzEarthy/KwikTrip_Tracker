@@ -3,7 +3,9 @@
 # Optional settings (put them in a .env file next to this file, or in the
 # Portainer / Dockge stack's environment):
 #   KT_DATA_DIR     Where the database, photos and backups live on the host.
-#                   Default ./backend/data (the folder the live stack already uses).
+#                   Use an ABSOLUTE host path when deploying from Portainer
+#                   (relative paths resolve inside Portainer's own data folder).
+#                   Default ./backend/data.
 #   KT_PORT         Port the site is served on. Default 5173.
 #   MAP_TILE_URL    Map tile URL template, e.g. a Jawg/Mapbox URL with your token.
 #                   Default: standard OpenStreetMap tiles (no key needed).
@@ -17,6 +19,9 @@ services:
       - SESSION_SECRET=${SESSION_SECRET:-}
     volumes:
       - ${KT_DATA_DIR:-./backend/data}:/app/data
+    labels:
+      # Images are built locally, so there is nothing for Watchtower to pull.
+      - com.centurylinklabs.watchtower.enable=false
     restart: unless-stopped
     # The API is only reachable through the frontend's nginx (/api).
     # Uncomment to expose it directly for debugging:
@@ -34,4 +39,6 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
     restart: unless-stopped
