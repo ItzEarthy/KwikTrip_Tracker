@@ -109,7 +109,11 @@ function createRouter({ db, auth, locations }) {
       vibe: r.ratingVibe,
     },
     comment: r.comment,
-    photos: db.prepare("SELECT id, filePath, uploadedAt FROM photos WHERE reviewId = ? ORDER BY id").all(r.id),
+    // Skip photos whose file is gone (older versions lost uploads on rebuild); the DB rows are kept.
+    photos: db
+      .prepare("SELECT id, filePath, uploadedAt FROM photos WHERE reviewId = ? ORDER BY id")
+      .all(r.id)
+      .filter((p) => fs.existsSync(path.join(config.UPLOAD_DIR, path.basename(p.filePath)))),
     createdAt: r.createdAt,
   });
 
