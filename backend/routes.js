@@ -72,10 +72,11 @@ function createRouter({ db, auth, locations }) {
   const unlinkUpload = (filePath) => {
     const name = path.basename(String(filePath));
     const full = path.join(config.UPLOAD_DIR, name);
+    const safeLogName = name.replace(/[\r\n\t\x00-\x1F\x7F]/g, "_");
     try {
       if (fs.existsSync(full)) fs.unlinkSync(full);
     } catch (e) {
-      console.error("Could not delete upload:", name.replace(/[^w.-]/g, "_"), e.code || "error");
+      console.error("Could not delete upload:", safeLogName, e.code || "error");
     }
   };
 
