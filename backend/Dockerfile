@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:25-bookworm-slim
 
 # sqlite3 CLI is handy for manual backups: docker compose exec backend sqlite3 /app/data/data.db .backup /app/data/manual.db
 RUN apt-get update \
